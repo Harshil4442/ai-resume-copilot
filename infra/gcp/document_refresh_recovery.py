@@ -162,6 +162,25 @@ def failed_v4_snapshot(path: Path, build: Any) -> dict[str, bytes]:
     return files
 
 
+def _require_job_absent(clients, name, build, *, unverified, exists):
+    """One exact Job GET; only native not-found proves expected absence."""
+    from infra.gcp import schema27_forward_diagnostics as diagnostics
+
+    try:
+        clients.job(name)
+    except clients.errors.HttpError as error:
+        build.need(type(error.status_code) is int and error.status_code == 404, unverified)
+    except diagnostics.ForwardDenied as error:
+        if not (type(error) is diagnostics.ForwardDenied
+                and error.code == "schema27_forward_read_failed"
+                and error.operation == "run_job_read"
+                and type(error.http_status) is int and error.http_status == 404
+                and error.exception_class == "HttpNotFoundError"):
+            raise
+    else:
+        raise build.RefreshDenied(exists)
+
+
 def verify_failed_v4(files: dict[str, bytes], clients: Any, probe: Any, build: Any) -> dict[str, Any]:
     """Read the failed V4 Job and its receipt without conferring acceptance."""
     build.need(set(files) == set(FAILED_V4_FILES) and manifest(files) == FAILED_V4_MANIFEST,
@@ -235,12 +254,9 @@ def verify_failed_v4(files: dict[str, bytes], clients: Any, probe: Any, build: A
         and all(item.get("attempted") is False and item.get("passed") is False for item in receipt.get("cases", [])),
         "document_refresh_failed_v4_receipt_changed")
     corpus_name = probe.PARENT + "/jobs/hirewiz-doc-six-" + handles["corpus"]["nonce"][:12]
-    try:
-        clients.job(corpus_name)
-    except clients.errors.HttpError as error:
-        build.need(error.status_code == 404, "document_refresh_failed_v4_corpus_absence_unverified")
-    else:
-        raise build.RefreshDenied("document_refresh_failed_v4_corpus_exists")
+    _require_job_absent(clients, corpus_name, build,
+        unverified="document_refresh_failed_v4_corpus_absence_unverified",
+        exists="document_refresh_failed_v4_corpus_exists")
     build.need(clients.job(job_name) == job, "document_refresh_failed_v4_job_changed")
     return {"workflow_run": "44263912800", "workflow_attempt": 1, "artifact": FAILED_V4_ARTIFACT,
         "manifest_sha256": FAILED_V4_MANIFEST, "source": FAILED_V4_SOURCE, "build_id": FAILED_V4_BUILD,
@@ -638,12 +654,9 @@ def verify_source_pre_native(files, values, clients, probe, build):
     nonces = (nonce, hashlib.sha256(("inventory:" + nonce).encode()).hexdigest()[:32])
     jobs = [probe.PARENT + "/jobs/hirewiz-doc-six-" + value[:12] for value in nonces]
     for job in jobs:
-        try:
-            clients.job(job)
-        except clients.errors.HttpError as error:
-            build.need(error.status_code == 404, "document_refresh_pre_native_absence_unverified")
-        else:
-            raise build.RefreshDenied("document_refresh_pre_native_job_exists_reconcile_only")
+        _require_job_absent(clients, job, build,
+            unverified="document_refresh_pre_native_absence_unverified",
+            exists="document_refresh_pre_native_job_exists_reconcile_only")
     return {"nonce": nonce, "build_id": identity["build_id"], "image": identity["immutable_image"],
         "manifest_sha256": manifest(files), "native_build_identity_sha256": sha(canonical(actual)),
         "absent_native_job": jobs[0], "absent_native_jobs": jobs, "native_job_http_status": 404,
@@ -778,12 +791,9 @@ def verify_pre_native(files: dict[str, bytes], clients: Any, probe: Any, build: 
     build.need(identity == {key: value for key, value in actual.items() if key != "source_sha256"},
                "document_refresh_pre_native_build_changed")
     job = probe.PARENT + "/jobs/hirewiz-doc-six-" + nonce[:12]
-    try:
-        clients.job(job)
-    except clients.errors.HttpError as error:
-        build.need(error.status_code == 404, "document_refresh_pre_native_absence_unverified")
-    else:
-        raise build.RefreshDenied("document_refresh_pre_native_job_exists_reconcile_only")
+    _require_job_absent(clients, job, build,
+        unverified="document_refresh_pre_native_absence_unverified",
+        exists="document_refresh_pre_native_job_exists_reconcile_only")
     return {"nonce": nonce, "build_id": identity["build_id"], "image": identity["immutable_image"],
             "manifest_sha256": manifest(files), "native_build_identity_sha256": sha(canonical(actual)),
             "absent_native_job": job, "native_job_http_status": 404, "historical_v1": historical_v1}
