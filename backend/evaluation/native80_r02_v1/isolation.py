@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,6 +19,7 @@ from evaluation.native80_r02_v1 import engine as e
 from evaluation.native80_r02_v1 import job as j
 from evaluation.native80_r02_v1.contracts import HeldOutQualifiedRunner as QualifiedRunner
 from evaluation.native_acquisition_v2 import isolation as original
+from evaluation.native_acquisition_v2.isolation import Closed as Closed
 
 ROOT = Path(__file__).resolve().parents[3]
 PROJECT, REGION, PROJECT_NUMBER = original.PROJECT, original.REGION, original.PROJECT_NUMBER
@@ -26,14 +27,62 @@ EVALUATOR, BUCKET, ROLE = original.EVALUATOR, original.BUCKET, original.ROLE
 RUNNER_REPOSITORY, SHA = original.RUNNER_REPOSITORY, original.SHA
 MAX_COMMON_FILES, MAX_INPUT_OBJECTS = original.MAX_COMMON_FILES, original.MAX_INPUT_OBJECTS
 RESERVED_VARIABLE_INPUT_BYTES = original.RESERVED_VARIABLE_INPUT_BYTES
-IsolationDenied, need, digest, Closed = original.IsolationDenied, original.need, original.digest, original.Closed
-VERSION = "held-out-r02-native-isolation-v1"
+IsolationDenied, need, digest = original.IsolationDenied, original.need, original.digest
+VERSION: Literal["held-out-r02-native-isolation-v1"] = "held-out-r02-native-isolation-v1"
 ENTRY = "backend/evaluation/native80_r02_v1/job.py"
 _ports, _development_reads = original._ports, original._development_reads
 
 
-class Plan(original.Plan):
+class Plan(Closed):
     schema_version: Literal["held-out-r02-native-isolation-v1"] = VERSION
+    purpose: Literal["unreviewed_held_out_capture_no_model_no_retail"]
+    evaluator: Literal["hirewiz-quality-dev@ai-resume-parser-482412.iam.gserviceaccount.com"]
+    evaluator_uid: str = Field(pattern=r"^[0-9]{19,21}$")
+    bucket: Literal["hirewiz-quality-dev-482412-20261031"]
+    bucket_metageneration: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    experiment_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{7,79}$")
+    valid_from: datetime
+    expires_at: datetime
+    controller_sha256: str = Field(pattern="^" + SHA + "$")
+    job_name: str = Field(pattern=r"^hirewiz-quality-held-out-[a-z0-9-]{8,32}$")
+    qualified_runner_receipt_sha256: str = Field(pattern="^" + SHA + "$")
+    inspector_service_uid: str = Field(min_length=1, max_length=128)
+    inspector_revision_uid: str = Field(min_length=1, max_length=128)
+    compiler_service_uid: str = Field(min_length=1, max_length=128)
+    compiler_revision_uid: str = Field(min_length=1, max_length=128)
+    inspector_image: str = Field(pattern=r"^us-central1-docker\.pkg\.dev/ai-resume-parser-482412/cloud-run-source-deploy/hirewiz-document-inspector@sha256:" + SHA + "$")
+    compiler_image: str = Field(pattern=r"^us-central1-docker\.pkg\.dev/ai-resume-parser-482412/cloud-run-source-deploy/hirewiz-native-tex@sha256:" + SHA + "$")
+    inspector_release: str = Field(pattern=r"^[a-f0-9]{40}$")
+    compiler_release: str = Field(pattern=r"^[a-f0-9]{40}$")
+    funding_evidence_sha256: str = Field(pattern="^" + SHA + "$")
+    acquisition_authorization_sha256: str = Field(pattern="^" + SHA + "$")
+    native_development_lock_sha256: str = Field(pattern="^" + SHA + "$")
+    native_dispatch_review_sha256: str = Field(pattern="^" + SHA + "$")
+    input_catalog_sha256: str = Field(pattern="^" + SHA + "$")
+    input_budget_sha256: str = Field(pattern="^" + SHA + "$")
+    bundle_name: str = Field(pattern=r"^input\.bundle\.(?:[0-2][0-9]|3[0-2])\.json$")
+    bundle_generation: str = Field(pattern=r"^[1-9][0-9]{0,20}$")
+    bundle_sha256: str = Field(pattern="^" + SHA + "$")
+
+    @model_validator(mode="after")
+    def finite(self) -> Plan:
+        need(all(value.tzinfo is not None for value in (self.valid_from, self.expires_at))
+             and self.valid_from < self.expires_at <= self.valid_from + timedelta(days=1), "window")
+        return self
+
+    @property
+    def namespace(self) -> str:
+        return f"gs://{self.bucket}/quality-held-out/{self.experiment_id}/"
+
+    @property
+    def condition(self) -> dict[str, str]:
+        prefix = f"projects/_/buckets/{self.bucket}/objects/quality-held-out/{self.experiment_id}/"
+        start, end = (value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+                      for value in (self.valid_from, self.expires_at))
+        return {"title": "quality-held-out-" + self.experiment_id,
+            "expression": ('resource.type == "storage.googleapis.com/Object" && '
+                f'resource.name.startsWith("{prefix}") && request.time >= timestamp("{start}") && '
+                f'request.time < timestamp("{end}")')}
 
 
 def checked_plan(value: Plan) -> Plan:

@@ -583,3 +583,84 @@ def test_metadata_change_during_native_evidence_read_never_returns_an_acceptance
     with pytest.raises(ValueError, match="worker_changed_during_proof"):
         resources.verify_worker_acceptance(t.plan, profile=t.profile, observer=t.observer)
     assert t.acceptance_calls == [False]
+
+
+def _model_boundary_packets(t):
+    """Owned proof data for the four distinct R02 wire families."""
+    import test_native_acquisition_v2_source as source_toys
+
+    from evaluation.native80_r02_v1 import isolation as selected
+    from evaluation.native_acquisition_v2 import isolation as prior
+
+    plan = source_toys.isolated_metadata.__wrapped__().plan.model_dump(mode="python")
+    plan["schema_version"] = selected.VERSION
+    intent = {"schema_version": engine.VERSION, "local_intent_id": "synth-040.source",
+        "request_sha256": "1" * 64, "source_sha256": "2" * 64,
+        "original_source_sha256": "3" * 64, "authorization_sha256": "4" * 64,
+        "reserved_minor": 1, "actual_native_cost_minor": None, "created_at": t.now,
+        "replay_authorized": False}
+    return [
+        (contracts.NativeDevelopmentTransportLock, legacy.NativeDevelopmentTransportLock,
+         copy.deepcopy(t.lock), "native-development-review-lock-v3"),
+        (contracts.TransportOriginRecord, legacy.TransportOriginRecord,
+         copy.deepcopy(t.origin), "development40-transport-native-origin-v1"),
+        (engine.PhaseIntent, legacy.PhaseIntent, intent, legacy.VERSION),
+        (selected.Plan, prior.Plan, plan, prior.VERSION),
+    ]
+
+
+def test_r02_standalone_models_keep_closed_distinct_selectors_and_original_authorization(r02_toys):
+    """A type repair cannot reinterpret an old proof or mint a new permit ABI."""
+    assert engine.Authorization is legacy.Authorization
+    assert engine.Artifact is legacy.Artifact
+    assert engine.PhaseResult is legacy.PhaseResult
+    for model, old_model, raw, old_version in _model_boundary_packets(r02_toys):
+        accepted = model.model_validate(raw)
+        assert accepted.schema_version == raw["schema_version"]
+        with pytest.raises(ValueError):
+            old_model.model_validate(accepted.model_dump(mode="python"))
+        with pytest.raises(ValueError):
+            model.model_validate(raw | {"schema_version": old_version})
+        with pytest.raises(ValueError):
+            model.model_validate(raw | {"unbound_authority": True})
+    model, _, plan, _ = _model_boundary_packets(r02_toys)[-1]
+    omitted = dict(plan)
+    del omitted["schema_version"]
+    assert model.model_validate(omitted).schema_version == plan["schema_version"]
+
+
+def test_r02_standalone_models_preserve_time_no_replay_and_nine_job_budgets(r02_toys):
+    """Independent models retain the original semantic refusal boundaries."""
+    lock, origin, intent, plan = _model_boundary_packets(r02_toys)
+    for model, _, raw, _ in (lock, origin, intent, plan):
+        model.model_validate(raw)
+
+    invalid_lock = copy.deepcopy(lock[2])
+    invalid_lock["reviewed_at"] = r02_toys.now + timedelta(days=2)
+    with pytest.raises(ValueError):
+        lock[0].model_validate(invalid_lock)
+    invalid_lock = copy.deepcopy(lock[2])
+    invalid_lock["journal_directory"] = invalid_lock["native_directory"] + "/nested"
+    with pytest.raises(ValueError):
+        lock[0].model_validate(invalid_lock)
+    invalid_lock = copy.deepcopy(lock[2])
+    invalid_lock["transport_origin"]["jobs"][0]["reference"]["sha256"] = "f" * 64
+    with pytest.raises(ValueError):
+        lock[0].model_validate(invalid_lock)
+
+    invalid_origin = copy.deepcopy(origin[2])
+    invalid_origin["batches"] = invalid_origin["batches"][:-1]
+    with pytest.raises(ValueError):
+        origin[0].model_validate(invalid_origin)
+    invalid_origin = copy.deepcopy(origin[2])
+    invalid_origin["batches"][1]["job_uid"] = invalid_origin["batches"][0]["job_uid"]
+    with pytest.raises(ValueError):
+        origin[0].model_validate(invalid_origin)
+
+    for changes in ({"replay_authorized": True}, {"reserved_minor": True},
+                    {"actual_native_cost_minor": 0}, {"created_at": r02_toys.now.replace(tzinfo=None)}):
+        with pytest.raises(ValueError):
+            intent[0].model_validate(intent[2] | changes)
+    for expiry in (plan[2]["valid_from"], plan[2]["valid_from"] + timedelta(days=1, microseconds=1)):
+        with pytest.raises(ValueError):
+            plan[0].model_validate(plan[2] | {"expires_at": expiry})

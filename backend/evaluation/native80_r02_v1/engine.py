@@ -12,6 +12,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from pydantic import Field, model_validator
+
 from app.domains.analysis import native_input_acquisition as development
 from app.domains.analysis import quality_packet as packet
 from app.domains.analysis import supported_evaluation_native as native
@@ -29,13 +31,47 @@ from evaluation.native80_r02_v1.contracts import (
 )
 from evaluation.native_acquisition_v2 import bridge
 from evaluation.native_acquisition_v2 import engine as old
+from evaluation.native_acquisition_v2.engine import (
+    AcquisitionDenied as AcquisitionDenied,
+)
+from evaluation.native_acquisition_v2.engine import (
+    Artifact as Artifact,
+)
+from evaluation.native_acquisition_v2.engine import (
+    Authorization as Authorization,
+)
+from evaluation.native_acquisition_v2.engine import (
+    Closed as Closed,
+)
+from evaluation.native_acquisition_v2.engine import (
+    NativeTransport as NativeTransport,
+)
+from evaluation.native_acquisition_v2.engine import (
+    OriginalDevelopmentBatch as OriginalDevelopmentBatch,
+)
+from evaluation.native_acquisition_v2.engine import (
+    PhaseResult as PhaseResult,
+)
+from evaluation.native_acquisition_v2.engine import (
+    RetainedObject as RetainedObject,
+)
+from evaluation.native_acquisition_v2.engine import (
+    RetainedObjectReference as RetainedObjectReference,
+)
+from evaluation.native_acquisition_v2.engine import (
+    ReviewedDevelopmentRunner as ReviewedDevelopmentRunner,
+)
+from evaluation.native_acquisition_v2.engine import (
+    TransportResourcePlan as TransportResourcePlan,
+)
+from evaluation.native_acquisition_v2.engine import (
+    TransportSourceObservation as TransportSourceObservation,
+)
+from evaluation.native_acquisition_v2.engine import (
+    VerifiedDevelopment as VerifiedDevelopment,
+)
 
-AcquisitionDenied, need = old.AcquisitionDenied, old.need
-Closed, Artifact, Authorization = old.Closed, old.Artifact, old.Authorization
-OriginalDevelopmentBatch, RetainedObject, RetainedObjectReference = old.OriginalDevelopmentBatch, old.RetainedObject, old.RetainedObjectReference
-TransportResourcePlan, TransportSourceObservation = old.TransportResourcePlan, old.TransportSourceObservation
-ReviewedDevelopmentRunner = old.ReviewedDevelopmentRunner
-VerifiedDevelopment = old.VerifiedDevelopment
+need = old.need
 PATH, MAX_ARTIFACT, MAX_INPUT_BYTES, MAX_BUNDLE_BYTES = old.PATH, old.MAX_ARTIFACT, old.MAX_INPUT_BYTES, old.MAX_BUNDLE_BYTES
 MAX_METADATA, MAX_PHASE_METADATA = old.MAX_METADATA, old.MAX_PHASE_METADATA
 DevelopmentLock = NativeDevelopmentTransportLock
@@ -44,7 +80,6 @@ TRANSPORT_ENTRY, TRANSPORT_CHANNEL_SHA256 = old.TRANSPORT_ENTRY, old.TRANSPORT_C
 _json, _path, read_artifact = old._json, old._path, old.read_artifact
 _active, _review_pages = old._active, old._review_pages
 _transport_template = old._transport_template
-PhaseResult, NativeTransport = old.PhaseResult, old.NativeTransport
 MAX_JOURNAL_BYTES = old.MAX_JOURNAL_BYTES
 journal_new, _request, _validate_capture = old.journal_new, old._request, old._validate_capture
 VERSION = "held-out-r02-native-service-acquisition-v1"
@@ -524,8 +559,23 @@ def plan(packet_root: Path, native_root: Path, auth: Authorization,
         "authorizes_retail": False}
 
 
-class PhaseIntent(old.PhaseIntent):
+class PhaseIntent(Closed):
     schema_version: Literal["held-out-r02-native-service-acquisition-v1"]
+    local_intent_id: str = Field(pattern=r"^synth-[0-9]{3}\.(?:source|compile|pdf)$")
+    request_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    original_source_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    authorization_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    reserved_minor: int = Field(strict=True, gt=0)
+    actual_native_cost_minor: None
+    created_at: datetime
+    replay_authorized: bool = Field(strict=True)
+
+    @model_validator(mode="after")
+    def aware(self) -> PhaseIntent:
+        need(self.created_at.tzinfo is not None, "intent_time")
+        need(self.replay_authorized is False, "intent_replay_forbidden")
+        return self
 
 
 def phase_state(root: Path, key: str, *, reserved_minor: int) -> dict[str, Any]:

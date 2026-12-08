@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -87,15 +88,93 @@ class WorkerAcceptance(old.Closed):
         return self
 
 
-class NativeDevelopmentTransportLock(old.NativeDevelopmentTransportLock):
+class NativeDevelopmentTransportLock(old.Closed):
+    """Separate successor; original lock-v2 and V1 receipts are never rewritten."""
     schema_version: Literal["native-development-r02-review-lock-v1"]
+    purpose: Literal["reviewed_native_development_inputs_before_held_out_capture"]
+    state: Literal["locked_before_held_out_native_capture"]
+    manifest_sha256: str
+    corpus_sha256: str
+    protocol_sha256: str
+    rubric_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    reviewed_by: str = Field(min_length=1, max_length=160)
+    reviewed_at: datetime
+    locked_at: datetime
+    native_directory: str = Field(pattern="^" + old.PATH + "$", max_length=256)
+    journal_directory: str = Field(pattern="^" + old.PATH + "$", max_length=256)
+    review_directory: str = Field(pattern="^" + old.PATH + "$", max_length=256)
+    authorization_directory: str = Field(pattern="^" + old.PATH + "$", max_length=256)
+    channel_directory: str = Field(pattern="^" + old.PATH + "$", max_length=256)
+    origin_directory: str = Field(pattern="^" + old.PATH + "$", max_length=256)
+    development_authorization: old.Artifact
+    development_plan: old.Artifact
+    capture_registry: old.Artifact
+    validation_map: old.Artifact
+    review_evidence: old.Artifact
+    runner_receipt: old.Artifact
+    ci_metadata: old.Artifact
+    build_metadata: old.Artifact
+    channel_binding: old.RetainedObject
+    transport_origin: old.TransportOriginFiles
+    definitions_bridge: Literal[None] = None
+    files: list[old.TransportEvidenceFile] = Field(min_length=1, max_length=old.MAX_AUTHORITY_FILES)
+
     worker_acceptance: old.Artifact
     identity_profile: old.Artifact
-    definitions_bridge: Literal[None] = None
+
+    @model_validator(mode="after")
+    def finite(self) -> NativeDevelopmentTransportLock:
+        old.need((self.manifest_sha256, self.corpus_sha256, self.protocol_sha256)
+             == (old.inputs.MANIFEST_SHA, old.inputs.CORPUS_SHA, old.inputs.PROTOCOL_SHA), "lock_packet")
+        old.need(all(t.tzinfo is not None for t in (self.reviewed_at, self.locked_at))
+             and self.reviewed_at <= self.locked_at, "lock_time")
+        paths = [row.path for row in self.files]
+        old.need(len(paths) == len(set(paths)), "duplicate_lock_file")
+        counts = Counter(row.kind for row in self.files)
+        old.need(all(count <= old.AUTHORITY_KINDS[kind][0] for kind, count in counts.items()), "lock_kind_count")
+        directories = (self.native_directory, self.journal_directory, self.review_directory,
+                       self.authorization_directory, self.channel_directory, self.origin_directory)
+        old.need(len(set(directories)) == 6 and not any(a.startswith(b + "/")
+             for a in directories for b in directories if a != b), "lock_directories")
+        origin = self.transport_origin
+        refs = [origin.source_verification, *origin.jobs]
+        old.need(len({row.artifact.path for row in refs}) == 10
+             and len({row.reference.name for row in refs}) == 10
+             and all(row.artifact.path == self.origin_directory + "/" + row.reference.name
+                 and row.artifact.sha256 == row.reference.sha256 for row in refs), "transport_origin_inventory")
+        expected = {row.artifact.path: (row.artifact.sha256,
+            "transport_origin" if index == 0 else "transport_job") for index, row in enumerate(refs)}
+        old.need({row.path: (row.sha256, row.kind) for row in self.files if row.kind in old.TRANSPORT_ORIGIN_KINDS}
+             == expected, "transport_origin_inventory")
+        return self
 
 
-class TransportOriginRecord(old.TransportOriginRecord):
+class TransportOriginRecord(old.Closed):
+    """Retained source/native correlation, not a fresh external verification."""
     schema_version: Literal["development40-r02-native-origin-v1"]
+    runner_receipt_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    runner_source: old.TransportSourceObservation
+    controller_release: str = Field(pattern=r"^[a-f0-9]{40}$")
+    controller_source_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    controller_ci_run_id: int = Field(strict=True, gt=0)
+    controller_ci_metadata_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    controller_ci_metadata: dict[str, Any]
+    source_verified_at: datetime
+    native_verified_at: datetime
+    verification: old.TransportSourceVerification
+    batches: list[old.TransportBatchOrigin] = Field(min_length=9, max_length=9)
+
+    @model_validator(mode="after")
+    def finite(self) -> TransportOriginRecord:
+        old.need(all(t.tzinfo is not None for t in (self.source_verified_at, self.native_verified_at))
+             and self.source_verified_at <= self.native_verified_at, "transport_origin_time")
+        old.need([row.batch_index for row in self.batches] == list(range(9))
+             and all(row.captured_at.tzinfo is not None for row in self.batches), "transport_origin_batches")
+        old.need(len({row.job.artifact.path for row in self.batches}) == 9
+             and len({row.job_uid for row in self.batches}) == 9
+             and len({row.resource_plan.job_name for row in self.batches}) == 9,
+             "transport_origin_job_alias")
+        return self
 
 
 class HeldOutQualifiedRunner(old.Closed):
