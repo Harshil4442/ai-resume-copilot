@@ -104,8 +104,10 @@ def test_fixed_scope_and_every_original_worker_source_byte_unchanged():
     assert runtime_changes == {"infra/document-processing/service.py", "infra/document-processing/processor.py"}
     assert (ROOT / profile.POLICY_PATH).read_bytes() == original_bytes[profile.POLICY_PATH]
     forward_changes = {name for name in profile.CONTRACT_PATHS if (ROOT / name).read_bytes() != retained_bytes[name]}
+    # Current routing intent support is separate from every frozen helper above.
     assert forward_changes == {
         "backend/scripts/document_refresh.py", "backend/scripts/document_test_image.py",
+        "infra/gcp/document_application_context.py",
         "infra/gcp/document_candidate_probe.py", "infra/gcp/document_candidate_release.py",
         "infra/gcp/document_refresh_probe.py", "infra/gcp/document_refresh_recovery.py",
         "infra/gcp/document_refresh_transition.py", "infra/gcp/document_source_release.py",
