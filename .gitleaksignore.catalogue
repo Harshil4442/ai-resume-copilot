@@ -18,3 +18,6 @@ fda08df9dce4b24fabaa59234101468b084e9d9e:infra/gcp/unified_credit_schema25_relea
 # Verified Git commit and fixture source SHA-256.
 e040049077fbbf330e7c51adeac7e9ad1c312511:docs/delivery/evidence/2026-11-05-employer-source-acceptance.json:sourcegraph-access-token:316
 87fae57662a80e061ad380b133478f834d56179e:backend/tests/fixtures/schema26_notification_reader/PROVENANCE.json:generic-api-key:16
+# Public SHA-256 of the installed Google Cloud SDK credentials implementation.
+# Verified against that source file; this is neither a credential nor a token.
+d8785776ad98b0d5ae02e9505796c48447e47464:infra/gcp/schema27_historical_custody.py:generic-api-key:39
