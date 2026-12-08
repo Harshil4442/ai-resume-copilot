@@ -18,6 +18,7 @@ from infra.gcp import document_patched_engine_release as patched
 from infra.gcp import document_source_patched_engine as engine
 from infra.gcp import document_source_release as source
 from infra.gcp import schema27_expired_v5_recovery as predecessor
+from infra.gcp import schema27_historical_custody as historical_custody
 from infra.gcp import schema27_mixed_identity_profile as identities
 from infra.gcp import schema27_mixed_maintenance as maintenance
 from infra.gcp import schema27_staged_restore as restoration
@@ -63,7 +64,8 @@ class HistoricalRestore:
         from infra.gcp import schema27_native_admission_completion as completion
 
         need(type(closed) in {admission.ClosedAdmission, completion.ClosedAdmissionCompletion,
-                             internal.ClosedInternalAdmission, finalizer.ClosedFinalAdmission},
+                             internal.ClosedInternalAdmission, finalizer.ClosedFinalAdmission,
+                             historical_custody.ClosedFinalAdmission},
              "patched_engine_closed_admission_kind")
         self.closed = closed
         need(type(plan) is restoration.RestorePlan and type(journal) is restoration.owned.Journal,
@@ -82,12 +84,15 @@ class HistoricalRestore:
         git = restoration.mixed.app.successor._git
         need(git(identities.ROOT, "rev-parse", plan.source["release"] + "^{tree}").decode().strip()
              == plan.source["tree"], "patched_engine_restore_historical_tree")
-        for name, stamp in plan.source["files"].items():
-            path = identities.ROOT / name
-            need(path.is_file() and not path.is_symlink() and path.resolve() == path
-                 and hashlib.sha256(path.read_bytes()).hexdigest() == stamp
-                 and hashlib.sha256(git(identities.ROOT, "show", plan.source["release"] + ":" + name)).hexdigest() == stamp,
-                 "patched_engine_restore_helper_changed")
+        if type(self.closed) is historical_custody.ClosedFinalAdmission:
+            self.closed.verify_restore_custody(plan, self.journal)
+        else:
+            for name, stamp in plan.source["files"].items():
+                path = identities.ROOT / name
+                need(path.is_file() and not path.is_symlink() and path.resolve() == path
+                     and hashlib.sha256(path.read_bytes()).hexdigest() == stamp
+                     and hashlib.sha256(git(identities.ROOT, "show", plan.source["release"] + ":" + name)).hexdigest() == stamp,
+                     "patched_engine_restore_helper_changed")
         original = restoration._original(plan)
         need(restoration._stage_pins(plan.application, original) == plan.stages,
              "patched_engine_restore_original_changed")
@@ -138,7 +143,7 @@ class HistoricalRestore:
 
         parent = (self.closed.restore_parent if type(self.closed) in {
                       completion.ClosedAdmissionCompletion, internal.ClosedInternalAdmission,
-                      finalizer.ClosedFinalAdmission}
+                      finalizer.ClosedFinalAdmission, historical_custody.ClosedFinalAdmission}
                   else self.closed.plan.parent)
         raw = restoration._private_read(parent["plan"], self.closed.parent_restore_plan_sha256)
         need(self.closed.parent_restore_plan_sha256 == RESTORE_PLAN_FILE_SHA256
@@ -176,6 +181,9 @@ def load_internal_admission(*, plan_path, plan_sha256, journal_path):
     if value["kind"] == internal.KIND:
         return internal.load_closed_internal(plan_path=plan_path,
             plan_sha256=plan_sha256, journal_path=journal_path)
+    if (Path(plan_path), plan_sha256, Path(journal_path)) == (
+            historical_custody.PLAN, historical_custody.PLAN_SHA256, historical_custody.JOURNAL):
+        return historical_custody.ClosedFinalAdmission(Path(plan_path), plan_sha256, Path(journal_path))
     return finalizer.load_closed_final(plan_path=plan_path,
         plan_sha256=plan_sha256, journal_path=journal_path)
 
