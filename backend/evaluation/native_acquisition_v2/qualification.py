@@ -58,12 +58,14 @@ APPLICATION_CONTRACTS = {
         "infra/gcp/schema27_native_migration.py"),
     "hirewiz_schema27_app_r02_v1": ("backend/scripts/schema27_app_r02_release_contract.py",
         "infra/gcp/schema27_native_migration.py"),
+    "hirewiz_schema27_app_mail_v1": ("backend/scripts/schema27_app_mail_release_contract.py",
+        "infra/gcp/schema27_native_migration.py"),
 }
 ENTRY = PREFIX + "job.py"
 VERSION = "held-out-native-source-v2"
 MAX_SOURCE = 512 * 1024
 PORT_PATH = "backend/scripts/qualify_native_quality_acquisition.py"
-PORT_SHA256 = '6b7d0027b60203610e21c100bbbd324da8c90be7ad7e9263444d32064bf44690'
+PORT_SHA256 = '4a4b25dc55d2c98bb088f6833c539cb020cd31dda2106a5701853649ee28e9b6'
 _PORTS: types.ModuleType | None = None
 _CHILD_ROOT: Path | None = None
 
@@ -438,6 +440,8 @@ def current_application_identity(root: Path, *, family: str) -> dict[str, Any]:
                                     "CURRENT_APPLICATION_APP_FILES"),
         "hirewiz_schema27_app_r02_v1": ("R02_APPLICATION_FAMILY", "R02_APPLICATION_APP_SHA256",
                                         "R02_APPLICATION_APP_FILES"),
+        "hirewiz_schema27_app_mail_v1": ("MAIL_APPLICATION_FAMILY", "MAIL_APPLICATION_APP_SHA256",
+                                         "MAIL_APPLICATION_APP_FILES"),
     }.get(family, ("APP_SHA256",))
     inputs = {PORT_PATH: port_fields,
         contract: ("CONTRACT", "CANDIDATE_APP_SHA256", "CANDIDATE_APP_FILES",
@@ -456,7 +460,7 @@ def current_application_identity(root: Path, *, family: str) -> dict[str, Any]:
     app = literals[contract]
     need(app["CONTRACT"] == family and app["CANDIDATE_APP_SHA256"] == source["app_sha256"]
          and app["CANDIDATE_APP_FILES"] == source["app_files"], "application_literal_changed")
-    if family in {"hirewiz_schema27_app_v1", "hirewiz_schema27_app_r02_v1"}:
+    if family in {"hirewiz_schema27_app_v1", "hirewiz_schema27_app_r02_v1", "hirewiz_schema27_app_mail_v1"}:
         current = literals[PORT_PATH]
         need(tuple(current[name] for name in port_fields) == (family, source["app_sha256"], source["app_files"]),
              "application_port_literal_changed")

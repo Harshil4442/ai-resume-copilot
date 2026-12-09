@@ -26,6 +26,9 @@ CURRENT_APPLICATION_APP_FILES = 316
 R02_APPLICATION_FAMILY = "hirewiz_schema27_app_r02_v1"
 R02_APPLICATION_APP_SHA256 = "8fc5d7a70aa028bd0d93d73be50b5554226b9580a022658bcb971af4f298ffb1"
 R02_APPLICATION_APP_FILES = 316
+MAIL_APPLICATION_FAMILY = "hirewiz_schema27_app_mail_v1"
+MAIL_APPLICATION_APP_SHA256 = 'e210ec78352c4fb944ae72cf0dfee898fa4418ce5362601ace7c1536966f1e7e'
+MAIL_APPLICATION_APP_FILES = 318
 ENTRY = "backend/scripts/native_acquisition_job.py"
 ENTRY_SHA256 = "8eef532ef4d4978e9dda000e47ee694b43b55e16a168f93f9c7da724ea9b8740"
 COMPONENT_PATHS = (
@@ -392,13 +395,18 @@ def current_application_modules(family: str):
     need(type(family) is str, "application_family")
     if family == SOURCE26_APPLICATION_FAMILY:
         return _source_modules()
-    need(family in {CURRENT_APPLICATION_FAMILY, R02_APPLICATION_FAMILY}, "application_family")
+    need(family in {CURRENT_APPLICATION_FAMILY, R02_APPLICATION_FAMILY, MAIL_APPLICATION_FAMILY}, "application_family")
     sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "infra/gcp")]
     import schema27_native_migration
     import unified_credit_schema25_release
 
     contract: Any
-    if family == R02_APPLICATION_FAMILY:
+    if family == MAIL_APPLICATION_FAMILY:
+        from scripts import schema27_app_mail_release_contract as mail_contract
+        contract = mail_contract
+        path, app_sha256, app_files = ("backend/scripts/schema27_app_mail_release_contract.py",
+                                      MAIL_APPLICATION_APP_SHA256, MAIL_APPLICATION_APP_FILES)
+    elif family == R02_APPLICATION_FAMILY:
         from scripts import schema27_app_r02_release_contract as r02_contract
         contract = r02_contract
         path, app_sha256, app_files = ("backend/scripts/schema27_app_r02_release_contract.py",
@@ -420,7 +428,7 @@ def current_application_modules(family: str):
 
 def current_application_observer(root: Path, *, family: str):
     """Select the exact source-image observer; construction grants no action."""
-    need(family != R02_APPLICATION_FAMILY, "profiled_native_observer_required")
+    need(family not in {R02_APPLICATION_FAMILY, MAIL_APPLICATION_FAMILY}, "profiled_native_observer_required")
     native, _, _ = current_application_modules(family)
     if family == CURRENT_APPLICATION_FAMILY:
         return native.Source27BridgeBoundary(root)
@@ -622,7 +630,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--source-child", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--application-family", choices=(SOURCE26_APPLICATION_FAMILY, CURRENT_APPLICATION_FAMILY, R02_APPLICATION_FAMILY),
+    parser.add_argument("--application-family", choices=(SOURCE26_APPLICATION_FAMILY, CURRENT_APPLICATION_FAMILY, R02_APPLICATION_FAMILY, MAIL_APPLICATION_FAMILY),
         help="Current application/operator source only; never retained producer or native QA qualification")
     args = parser.parse_args()
     try:

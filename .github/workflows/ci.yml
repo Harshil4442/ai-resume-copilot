@@ -297,6 +297,7 @@ jobs:
           import psycopg
           with psycopg.connect("postgresql://hirewiz:hirewiz@127.0.0.1:55433/hirewiz_test", autocommit=True) as connection:
               connection.execute("CREATE DATABASE hirewiz_admission_test")
+              connection.execute("CREATE DATABASE hirewiz_mail_wake_test")
           PY
       - name: Validate PostgreSQL migrations
         working-directory: backend
@@ -463,30 +464,33 @@ jobs:
           HIREWIZ_TEST_POSTGRES_URL: postgresql+psycopg://hirewiz:hirewiz@127.0.0.1:55433/hirewiz_admission_test
           HIREWIZ_OWNED_REDIS_SERVER: ${{ steps.native-metadata-redis.outputs.binary }}
         run: .venv/bin/python -I -B scripts/qualify_schema26_retained_v3.py --phase protocol
-      - name: Qualify R02 schema27 app compatibility
+      - name: Qualify mail schema27 app compatibility
         working-directory: backend
         env:
           HIREWIZ_APP_COMPATIBILITY_REQUIRED: "true"
           HIREWIZ_AUTHORITY_EMULATOR_REQUIRED: "true"
           HIREWIZ_TEST_POSTGRES_URL: postgresql+psycopg://hirewiz:hirewiz@127.0.0.1:55433/hirewiz_admission_test
           HIREWIZ_OWNED_REDIS_SERVER: ${{ steps.native-metadata-redis.outputs.binary }}
-        run: .venv/bin/python -I -B scripts/qualify_schema27.py --phase compatibility --application-family hirewiz_schema27_app_r02_v1
-      - name: Qualify R02 schema27 app native protocol
+          SECURITY_MAIL_WAKE_TEST_DATABASE_URL: postgresql+psycopg://hirewiz:hirewiz@127.0.0.1:55433/hirewiz_mail_wake_test
+        run: .venv/bin/python -I -B scripts/qualify_schema27.py --phase compatibility --application-family hirewiz_schema27_app_mail_v1
+      - name: Qualify mail schema27 app native protocol
         working-directory: backend
         env:
           HIREWIZ_APP_COMPATIBILITY_REQUIRED: "true"
           HIREWIZ_AUTHORITY_EMULATOR_REQUIRED: "true"
           HIREWIZ_TEST_POSTGRES_URL: postgresql+psycopg://hirewiz:hirewiz@127.0.0.1:55433/hirewiz_admission_test
           HIREWIZ_OWNED_REDIS_SERVER: ${{ steps.native-metadata-redis.outputs.binary }}
-        run: .venv/bin/python -I -B scripts/qualify_schema27.py --phase protocol --application-family hirewiz_schema27_app_r02_v1
+          SECURITY_MAIL_WAKE_TEST_DATABASE_URL: postgresql+psycopg://hirewiz:hirewiz@127.0.0.1:55433/hirewiz_mail_wake_test
+        run: .venv/bin/python -I -B scripts/qualify_schema27.py --phase protocol --application-family hirewiz_schema27_app_mail_v1
       - name: Run backend tests
         working-directory: backend
         env:
-          HIREWIZ_SCHEMA27_APPLICATION_FAMILY: hirewiz_schema27_app_r02_v1
+          HIREWIZ_SCHEMA27_APPLICATION_FAMILY: hirewiz_schema27_app_mail_v1
           HIREWIZ_APP_COMPATIBILITY_REQUIRED: "true"
           PYTEST_ADDOPTS: "--durations=50"
           CI_POSTGRES_CONTAINER_ID: ${{ job.services.postgres.id }}
           HIREWIZ_TEST_POSTGRES_URL: postgresql+psycopg://hirewiz:hirewiz@127.0.0.1:55433/hirewiz_admission_test
+          SECURITY_MAIL_WAKE_TEST_DATABASE_URL: postgresql+psycopg://hirewiz:hirewiz@127.0.0.1:55433/hirewiz_mail_wake_test
           HIREWIZ_TRANSFER_POSTGRES_REQUIRED: "true"
           PAIRING_PASSWORD_TEST_POSTGRES_ADMIN_URL: postgresql+psycopg://hirewiz:hirewiz@127.0.0.1:55433/postgres
           PAIRING_PASSWORD_TEST_POSTGRES_REQUIRED: "true"

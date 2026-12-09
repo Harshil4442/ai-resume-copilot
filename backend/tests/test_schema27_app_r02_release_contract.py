@@ -47,9 +47,13 @@ def owned(legacy_owned, monkeypatch):
     return state
 
 
-def test_exact_current_inventory_and_phase_semantics_have_a_distinct_non_native_family():
+def test_exact_frozen_r02_inventory_and_phase_semantics_keep_their_non_native_family():
     root = Path(__file__).resolve().parents[2]
-    app = r02.current_app(root)
+    from infra.gcp import unified_credit_schema25_release as release
+
+    # The current checkout now belongs to a different explicit family. Read the
+    # original qualified R02 application through the existing bounded Git reader.
+    app = release.prior_app_files(root, "b55ebe3d8996a2db9746af352059861b4deec4f4")
     assert len(app) == r02.CANDIDATE_APP_FILES == 316
     assert r02.app_digest(app) == r02.CANDIDATE_APP_SHA256 == ports.R02_APPLICATION_APP_SHA256
     assert r02.CONTRACT == gate.R02_FAMILY == ports.R02_APPLICATION_FAMILY

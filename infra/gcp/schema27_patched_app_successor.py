@@ -33,8 +33,10 @@ inventory=(contract.app_digest(files),len(files))
 matches=[row for row in json.loads(sys.argv[2]) if inventory==tuple(row[1:])]
 assert len(matches)==1
 family=matches[0][0]
-if family != contract.CONTRACT:
+if family == "hirewiz_schema27_app_r02_v1":
     from scripts import schema27_app_r02_release_contract as contract
+elif family == "hirewiz_schema27_app_mail_v1":
+    from scripts import schema27_app_mail_release_contract as contract
 assert family==contract.CONTRACT
 assert inventory==(contract.CANDIDATE_APP_SHA256,contract.CANDIDATE_APP_FILES)
 from evaluation.native_acquisition_v2.qualification import current_application_identity
@@ -89,13 +91,14 @@ def qualify_selected(root, release):
 
 
 def _application_contracts():
+    from scripts import schema27_app_mail_release_contract as mail
     from scripts import schema27_app_r02_release_contract as r02
     from scripts import schema27_app_release_contract as legacy
 
-    for contract in (legacy, r02):
+    for contract in (legacy, r02, mail):
         need(Path(contract.__file__).resolve() == Path(__file__).resolve().parents[2]
              / "backend/scripts" / (contract.__name__.split(".")[-1] + ".py"), "module_origin")
-    return legacy, r02
+    return legacy, r02, mail
 
 
 def _application_contract(descriptor):
@@ -106,7 +109,7 @@ def _application_contract(descriptor):
 
 
 class SourceBoundary(patched.MixedSourceBoundary):
-    """Existing patched native worker proof, with explicit old/R02 app sources."""
+    """Existing patched native worker proof, with explicit old/R02/mail app sources."""
     def verify_document_configuration(self, application):
         selected = mixed.execution_profile(self)
         result = patched.verify_document_profile(self, application, selected)

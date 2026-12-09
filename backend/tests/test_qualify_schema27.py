@@ -129,11 +129,11 @@ def test_current_application_role_cannot_be_relabelled_native_or_other_source(fi
             CANDIDATE_APP_FILES=312), "a" * 64)
 
 
-def write_report(path, *, phase, damage=None):
-    allowed = gate.public_cases(gate.ROOT, phase)
+def write_report(path, *, phase, damage=None, family=gate.FAMILY):
+    allowed = gate.public_cases(gate.ROOT, phase, family)
     suite = ElementTree.Element("testsuite")
     for module, names in allowed.items():
-        required = {name: count for (mod, name), count in gate.REQUIRED_CASES[phase].items() if mod == module}
+        required = {name: count for (mod, name), count in gate.required_cases(phase, family).items() if mod == module}
         entries = required or {sorted(names)[0]: 1}
         for name, count in entries.items():
             for ordinal in range(count):
@@ -192,8 +192,8 @@ def test_actual_workflow_retains_historical_steps_and_makes_new27_phases_mandato
     commands = {
         "Qualify schema26 app v3 compatibility": "qualify_schema26_retained_v3.py --phase compatibility",
         "Qualify schema26 app v3 native protocol": "qualify_schema26_retained_v3.py --phase protocol",
-        "Qualify R02 schema27 app compatibility": "qualify_schema27.py --phase compatibility --application-family hirewiz_schema27_app_r02_v1",
-        "Qualify R02 schema27 app native protocol": "qualify_schema27.py --phase protocol --application-family hirewiz_schema27_app_r02_v1",
+        "Qualify mail schema27 app compatibility": "qualify_schema27.py --phase compatibility --application-family hirewiz_schema27_app_mail_v1",
+        "Qualify mail schema27 app native protocol": "qualify_schema27.py --phase protocol --application-family hirewiz_schema27_app_mail_v1",
     }
     redis = next(i for i, step in enumerate(steps) if step.get("id") == "native-metadata-redis")
     for name, command in commands.items():
@@ -208,7 +208,10 @@ def test_actual_workflow_retains_historical_steps_and_makes_new27_phases_mandato
     assert sum(step.get("name") == "Qualify retained actual-source schema25 app v1" for step in steps) == 1
     assert sum(step.get("name") == "Qualify retained actual-source schema25 app v2" for step in steps) == 1
     full = next(step for step in steps if step.get("name") == "Run backend tests")
-    assert full["env"][gate.APPLICATION_FAMILY_ENV] == gate.R02_FAMILY
+    assert full["env"][gate.APPLICATION_FAMILY_ENV] == gate.MAIL_FAMILY
+    assert full["env"][gate.MAIL_PG_ENV] == gate.MAIL_PG_URL
+    for name in ("Qualify mail schema27 app compatibility", "Qualify mail schema27 app native protocol"):
+        assert next(step for step in steps if step.get("name") == name)["env"][gate.MAIL_PG_ENV] == gate.MAIL_PG_URL
     import re
 
     assert re.findall(r"--ignore=(\S+)", full["run"]) == [
@@ -219,7 +222,7 @@ def test_actual_workflow_retains_historical_steps_and_makes_new27_phases_mandato
 
 
 @pytest.mark.parametrize("outcome", ["failure", "timeout", "changed_source", "success"])
-@pytest.mark.parametrize("family", [gate.FAMILY, gate.R02_FAMILY])
+@pytest.mark.parametrize("family", [gate.FAMILY, gate.R02_FAMILY, gate.MAIL_FAMILY])
 def test_original_child_once_no_replay_and_cleanup_only_after_success(monkeypatch, tmp_path, capsys, outcome, family):
     root = tmp_path / "source"
     (root / "backend").mkdir(parents=True)
@@ -231,6 +234,8 @@ def test_original_child_once_no_replay_and_cleanup_only_after_success(monkeypatc
     monkeypatch.setattr(gate, "public_cases", lambda *_: {"test_owned": {"test_owned"}})
     monkeypatch.setattr(gate, "SUITES", {"compatibility": ("tests/test_owned.py",)})
     monkeypatch.setattr(gate, "REQUIRED_CASES", {"compatibility": {("test_owned", "test_owned"): 1}})
+    monkeypatch.setattr(gate, "MAIL_COMPATIBILITY_SUITES", ())
+    monkeypatch.setattr(gate, "MAIL_REQUIRED_CASES", {})
     calls = []
 
     def child(command, **kwargs):
@@ -336,10 +341,11 @@ def test_unsafe_failed_child_report_has_only_fixed_unavailable_code(private_chil
         "code": "schema27_child_report_unavailable", "qualified": False}
 
 
-@pytest.mark.parametrize("family", [None, gate.FAMILY, gate.R02_FAMILY])
+@pytest.mark.parametrize("family", [None, gate.FAMILY, gate.R02_FAMILY, gate.MAIL_FAMILY])
 def test_mixed_source_fixture_selects_only_the_exact_current_descriptor(monkeypatch, family):
     from test_schema27_app_compatibility_postgres import selected_application_contract
 
+    from scripts import schema27_app_mail_release_contract as mail
     from scripts import schema27_app_r02_release_contract as r02
     from scripts import schema27_app_release_contract as old
 
@@ -347,7 +353,7 @@ def test_mixed_source_fixture_selects_only_the_exact_current_descriptor(monkeypa
         monkeypatch.delenv(gate.APPLICATION_FAMILY_ENV, raising=False)
     else:
         monkeypatch.setenv(gate.APPLICATION_FAMILY_ENV, family)
-    assert selected_application_contract() is (r02 if family == gate.R02_FAMILY else old)
+    assert selected_application_contract() is {gate.FAMILY: old, gate.R02_FAMILY: r02, gate.MAIL_FAMILY: mail}.get(family, old)
 
 
 def test_unknown_mixed_source_family_refuses_before_database_or_archive(monkeypatch, tmp_path):
@@ -392,3 +398,51 @@ def test_source_profile_failure_names_its_owned_stage_and_public_denial_only(mon
     assert report["denial_code"] == "source27_forward_document_ci_required"
     assert report["stage"] == "source_identity" and report["exception_class"] == "Source27Denied"
     assert report["qualified"] is False
+
+
+@pytest.mark.parametrize("family", [gate.FAMILY, gate.R02_FAMILY])
+def test_old_families_keep_original_suites_and_drop_ambient_mail_database(ci, family):
+    result = gate.environment(ci | {gate.MAIL_PG_ENV: "untrusted-ambient"}, platform="linux", family=family)
+    assert gate.MAIL_PG_ENV not in result
+    for phase in gate.SUITES:
+        assert gate.selected_suites(phase, family) == gate.SUITES[phase]
+        assert gate.required_cases(phase, family) == gate.REQUIRED_CASES[phase]
+
+
+@pytest.mark.parametrize("value", [None, "", "postgresql+psycopg://hirewiz:hirewiz@remote.invalid/hirewiz_mail_wake_test",
+    gate.MAIL_PG_URL + "?options=foreign", gate.MAIL_PG_URL.replace("55433", "5432"),
+    gate.MAIL_PG_URL.replace("mail_wake_test", "admission_test")])
+def test_mail_family_refuses_unprepared_database_before_child_or_source(ci, value):
+    source = ci | ({gate.MAIL_PG_ENV: value} if value is not None else {})
+    with pytest.raises(gate.Schema27QualificationDenied, match="owned_mail_postgres_required"):
+        gate.environment(source, platform="linux", family=gate.MAIL_FAMILY)
+
+
+def test_mail_family_keeps_only_the_exact_dedicated_database_and_requires_fourteen_pg_cases(ci):
+    result = gate.environment(ci | {gate.MAIL_PG_ENV: gate.MAIL_PG_URL, "DATABASE_URL": "foreign"},
+        platform="linux", family=gate.MAIL_FAMILY)
+    assert result[gate.MAIL_PG_ENV] == gate.MAIL_PG_URL and "DATABASE_URL" not in result
+    assert gate.selected_suites("compatibility", gate.MAIL_FAMILY) == gate.COMPATIBILITY_SUITES + gate.MAIL_COMPATIBILITY_SUITES
+    assert gate.selected_suites("protocol", gate.MAIL_FAMILY) == gate.PROTOCOL_SUITES
+    assert sum(gate.MAIL_REQUIRED_CASES.values()) == 14
+    assert set(gate.required_cases("compatibility", gate.MAIL_FAMILY)) == set(gate.REQUIRED_CASES["compatibility"]) | set(gate.MAIL_REQUIRED_CASES)
+
+
+@pytest.mark.parametrize("damage", [None, "skipped", "missing"])
+def test_mail_report_must_include_every_original_and_new_pg_case(tmp_path, damage):
+    report = tmp_path / "mail-junit.xml"
+    allowed = write_report(report, phase="compatibility", family=gate.MAIL_FAMILY)
+    if damage:
+        tree = ElementTree.parse(report)
+        root = tree.getroot()
+        case = next(case for case in root if case.get("classname") == "test_security_mail_wake_budget_postgres")
+        if damage == "missing":
+            root.remove(case)
+        else:
+            ElementTree.SubElement(case, "skipped")
+        tree.write(report)
+    if damage:
+        with pytest.raises(gate.Schema27QualificationDenied):
+            gate.validate_report(report, phase="compatibility", allowed=allowed, family=gate.MAIL_FAMILY)
+    else:
+        assert gate.validate_report(report, phase="compatibility", allowed=allowed, family=gate.MAIL_FAMILY) >= 14

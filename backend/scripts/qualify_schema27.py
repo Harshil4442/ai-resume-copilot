@@ -20,6 +20,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "infra/gcp"), str(ROOT)]
 FAMILY = "hirewiz_schema27_app_v1"
 R02_FAMILY = "hirewiz_schema27_app_r02_v1"
+MAIL_FAMILY = "hirewiz_schema27_app_mail_v1"
+MAIL_PG_ENV = "SECURITY_MAIL_WAKE_TEST_DATABASE_URL"
+MAIL_PG_URL = "postgresql+psycopg://hirewiz:hirewiz@127.0.0.1:55433/hirewiz_mail_wake_test"
 APPLICATION_FAMILY_ENV = "HIREWIZ_SCHEMA27_APPLICATION_FAMILY"
 COMPATIBILITY_SUITES = (
     "tests/test_notification_schema27_step_postgres.py",
@@ -62,6 +65,23 @@ PROTOCOL_SUITES = (
     "tests/test_neon_schema27_release_transport.py",
 )
 SUITES = {"compatibility": COMPATIBILITY_SUITES, "protocol": PROTOCOL_SUITES}
+MAIL_COMPATIBILITY_SUITES = (
+    "tests/test_security_mail_wake_budget_postgres.py",
+    "tests/test_security_mail_wake_reconciliation_postgres.py",
+)
+MAIL_REQUIRED_CASES = {
+    ("test_security_mail_wake_budget_postgres", "test_concurrent_precreates_cannot_double_spend_global_work_allowance"): 2,
+    ("test_security_mail_wake_budget_postgres", "test_unknown_prior_period_hold_still_consumes_new_global_allocation"): 1,
+    ("test_security_mail_wake_budget_postgres", "test_orphan_hold_survives_owner_deletion"): 1,
+    ("test_security_mail_wake_budget_postgres", "test_parallel_duplicate_worker_callbacks_cannot_exceed_durable_attempt_cap"): 1,
+    ("test_security_mail_wake_budget_postgres", "test_funding_policy_expiry_after_actual_money_lock_wait_refuses_create"): 1,
+    ("test_security_mail_wake_reconciliation_postgres", "test_parallel_same_or_conflicting_cost_receipts_never_double_settle"): 2,
+    ("test_security_mail_wake_reconciliation_postgres", "test_owner_deletion_parallel_with_settlement_preserves_exact_replay"): 1,
+    ("test_security_mail_wake_reconciliation_postgres", "test_freeze_serializes_with_racing_worker_begin_without_accepting_stale_plan"): 1,
+    ("test_security_mail_wake_reconciliation_postgres", "test_rollback_keeps_hold_and_same_complete_plan_ready"): 1,
+    ("test_security_mail_wake_reconciliation_postgres", "test_new_operator_write_rechecks_expiry_after_actual_money_lock_wait"): 2,
+    ("test_security_mail_wake_reconciliation_postgres", "test_final_ack_serializes_with_freeze_and_invalidates_stale_freeze_plan"): 1,
+}
 REQUIRED_CASES = {
     "compatibility": {
         ("test_notification_schema27_step_postgres", "test_additive27_exact_catalog_acl_and_old_rows_fence_survive"): 1,
@@ -182,12 +202,16 @@ def need(value, reason):
         raise Schema27QualificationDenied("schema27_qualification_" + reason)
 
 
-def environment(source, *, platform):
+def environment(source, *, platform, family=FAMILY):
     from scripts.qualify_schema26_retained_v3 import _environment
 
+    need(family in {FAMILY, R02_FAMILY, MAIL_FAMILY}, "application_family")
     result = _environment(source, platform=platform)
     need(source.get("HIREWIZ_APP_COMPATIBILITY_REQUIRED") == "true"
          and source.get("HIREWIZ_AUTHORITY_EMULATOR_REQUIRED") == "true", "mandatory_context")
+    if family == MAIL_FAMILY:
+        need(source.get(MAIL_PG_ENV) == MAIL_PG_URL, "owned_mail_postgres_required")
+        result[MAIL_PG_ENV] = MAIL_PG_URL
     return result
 
 
@@ -198,11 +222,13 @@ def source_identity(root, family=FAMILY):
     from evaluation.native_acquisition_v2.qualification import current_application_identity
     from scripts.qualify_native_quality_acquisition import current_application_modules
 
-    need(family in {FAMILY, R02_FAMILY}, "application_family")
+    need(family in {FAMILY, R02_FAMILY, MAIL_FAMILY}, "application_family")
     _, contract, _ = current_application_modules(family)
     need(Path(release.__file__).resolve() == root / "infra/gcp/unified_credit_schema25_release.py",
          "release_import_origin")
-    descriptor = ("schema27_app_r02_release_contract.py" if family == R02_FAMILY else "schema27_app_release_contract.py")
+    descriptor = {FAMILY: "schema27_app_release_contract.py",
+                  R02_FAMILY: "schema27_app_r02_release_contract.py",
+                  MAIL_FAMILY: "schema27_app_mail_release_contract.py"}[family]
     need(Path(contract.__file__).resolve() == root / "backend/scripts" / descriptor,
          "contract_import_origin")
     prior = release.prior_app_files(root, contract.PRIOR_RELEASE)
@@ -214,7 +240,7 @@ def source_identity(root, family=FAMILY):
 
 def validate_application_identity(identity, contract, stamp, family=FAMILY):
     source = identity.get("application_source", {})
-    need(family in {FAMILY, R02_FAMILY} and identity.get("family") == source.get("family") == family
+    need(family in {FAMILY, R02_FAMILY, MAIL_FAMILY} and identity.get("family") == source.get("family") == family
          and source.get("qualification_sha256") == stamp
          and (source.get("app_sha256"), source.get("app_files")) ==
              (contract.CANDIDATE_APP_SHA256, contract.CANDIDATE_APP_FILES), "current_application_binding")
@@ -223,10 +249,20 @@ def validate_application_identity(identity, contract, stamp, family=FAMILY):
              "native_approval", "processing_authorized", "authorizes_retail")), "non_native_application_role")
 
 
-def public_cases(root, phase):
+def selected_suites(phase, family=FAMILY):
     need(phase in SUITES, "phase_required")
+    need(family in {FAMILY, R02_FAMILY, MAIL_FAMILY}, "application_family")
+    return SUITES[phase] + (MAIL_COMPATIBILITY_SUITES if family == MAIL_FAMILY and phase == "compatibility" else ())
+
+
+def required_cases(phase, family=FAMILY):
+    selected_suites(phase, family)
+    return {**REQUIRED_CASES[phase], **(MAIL_REQUIRED_CASES if family == MAIL_FAMILY and phase == "compatibility" else {})}
+
+
+def public_cases(root, phase, family=FAMILY):
     result = {}
-    for suite in SUITES[phase]:
+    for suite in selected_suites(phase, family):
         path = root / "backend" / suite
         need(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 1024**2,
              "suite_source_required")
@@ -297,7 +333,7 @@ def failed_child_tests(directory, report, owner, allowed):
         return unavailable
 
 
-def validate_report(path, *, phase, allowed):
+def validate_report(path, *, phase, allowed, family=FAMILY):
     cases = report_cases(path)
     seen: set[tuple[str, str]] = set()
     counts: dict[tuple[str, str], int] = {}
@@ -313,20 +349,20 @@ def validate_report(path, *, phase, allowed):
              "every_case_must_pass")
         counts[module, name] = counts.get((module, name), 0) + 1
     need(all(any(module == key[0] for key in counts) for module in allowed), "suite_missing")
-    need(all(counts.get(key) == count for key, count in REQUIRED_CASES[phase].items()),
+    need(all(counts.get(key) == count for key, count in required_cases(phase, family).items()),
          "mandatory_cases_missing")
     return len(cases)
 
 
 def run(root, phase, family=FAMILY):
     need(phase in SUITES, "phase_required")
-    env = environment(dict(os.environ), platform=sys.platform)
-    need(family in {FAMILY, R02_FAMILY}, "application_family")
+    env = environment(dict(os.environ), platform=sys.platform, family=family)
+    need(family in {FAMILY, R02_FAMILY, MAIL_FAMILY}, "application_family")
     stamp = source_identity(root, family)
     # The child must consume the same explicit role after the closed retained
     # environment allowlist; ambient selectors cannot choose a different family.
     env[APPLICATION_FAMILY_ENV] = family
-    allowed = public_cases(root, phase)
+    allowed = public_cases(root, phase, family)
     from tests.expense_policy_fixtures import synthetic_expense_policy
     from tests.model_cost_fixtures import synthetic_policy
 
@@ -341,7 +377,7 @@ def run(root, phase, family=FAMILY):
     report = directory / "junit.xml"
     try:
         result = subprocess.run([sys.executable, "-I", "-B", "-m", "pytest", "--noconftest", "-q",
-            *SUITES[phase], "--junitxml", str(report)], cwd=root / "backend", env=env,
+            *selected_suites(phase, family), "--junitxml", str(report)], cwd=root / "backend", env=env,
             stdin=subprocess.DEVNULL, capture_output=True, timeout=CHILD_SECONDS, check=False)
     except BaseException:
         raise Schema27QualificationDenied("schema27_qualification_child_outcome_unknown") from None
@@ -350,7 +386,7 @@ def run(root, phase, family=FAMILY):
         print(json.dumps(failed_child_tests(directory, report, owner, allowed), sort_keys=True))
     need(result.returncode == 0, "child_failed")
     need(len(result.stdout) <= MAX_REPORT_BYTES and len(result.stderr) <= MAX_REPORT_BYTES, "output_bound")
-    count = validate_report(report, phase=phase, allowed=allowed)
+    count = validate_report(report, phase=phase, allowed=allowed, family=family)
     report_custody(directory, report, owner)
     need(source_identity(root, family) == stamp, "source_changed_during_child")
     report.unlink()
@@ -362,7 +398,8 @@ SAFE_DENIAL_CODES = frozenset({
     "source27_forward_document_ci_required", "source27_patched_document_ci_required",
     "source27_patched_document_profile_kind", "source27_worker_source_changed",
     "source27_current_app_unqualified", "source27_document_helper_scope",
-    "source27_current_app_r02_unqualified",
+    "source27_current_app_r02_unqualified", "source27_current_app_mail_unqualified",
+    "schema27_qualification_owned_mail_postgres_required",
     "source27_direct_document_qualification_changed", "source27_document_helper_changed_during_fingerprint",
     "schema27_qualification_child_failed", "schema27_qualification_child_outcome_unknown",
     "schema27_qualification_every_case_must_pass", "schema27_qualification_current_application_binding",
@@ -399,7 +436,7 @@ def failure_diagnostic(error):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", required=True, choices=tuple(SUITES))
-    parser.add_argument("--application-family", choices=(FAMILY, R02_FAMILY), default=FAMILY,
+    parser.add_argument("--application-family", choices=(FAMILY, R02_FAMILY, MAIL_FAMILY), default=FAMILY,
         help="Explicit current application source family; never native QA authority")
     arguments = parser.parse_args()
     try:

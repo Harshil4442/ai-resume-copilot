@@ -227,10 +227,13 @@ def test_lost_ACK_reconciles_effect_without_replay_or_inventing_ACK(selected):
     assert c.journal.read(marker + '.started') == started
 
 
-def test_real_contract_modules_keep_exact_legacy_and_R02_inventory():
-    legacy, r02 = op._application_contracts()
+def test_real_contract_modules_keep_exact_legacy_R02_and_mail_inventory():
+    legacy, r02, mail = op._application_contracts()
     assert legacy.CANDIDATE_APP_SHA256 != r02.CANDIDATE_APP_SHA256
     assert legacy.CANDIDATE_APP_FILES == r02.CANDIDATE_APP_FILES == 316
+    assert mail.CANDIDATE_APP_FILES == 318
+    assert len({contract.CANDIDATE_APP_SHA256 for contract in (legacy, r02, mail)}) == 3
+    assert op._application_contract(descriptor(mail.CANDIDATE_APP_SHA256, 318)) is mail
     assert op._application_contract(descriptor(legacy.CANDIDATE_APP_SHA256)) is legacy
     assert op._application_contract(descriptor(r02.CANDIDATE_APP_SHA256)) is r02
 
@@ -257,3 +260,39 @@ def test_help_never_constructs_auth_or_changes_application(monkeypatch, capsys):
         op.main()
     assert caught.value.code == 0
     assert '{capture,stage,advance,observe,reconcile,rollback}' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("family", ["hirewiz_schema27_app_v1", "hirewiz_schema27_app_r02_v1", "hirewiz_schema27_app_mail_v1", "unreviewed-family"])
+def test_actual_isolated_child_has_closed_legacy_r02_mail_dispatch(tmp_path, family):
+    """Execute the original child on owned toy modules, never a source proof."""
+    import subprocess
+    import sys
+
+    root = tmp_path / "owned-child-source"
+    for package in ("scripts", "evaluation", "evaluation/native_acquisition_v2"):
+        directory = root / "backend" / package
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "__init__.py").write_text("")
+    contracts = {"schema27_app_release_contract": "hirewiz_schema27_app_v1",
+        "schema27_app_r02_release_contract": "hirewiz_schema27_app_r02_v1",
+        "schema27_app_mail_release_contract": "hirewiz_schema27_app_mail_v1"}
+    for name, selected in contracts.items():
+        (root / "backend/scripts" / (name + ".py")).write_text(
+            "CONTRACT=" + repr(selected) + "\nCANDIDATE_APP_SHA256='" + "a" * 64 + "'\n"
+            "CANDIDATE_APP_FILES=1\ndef current_app(root): return {'owned':b'owned'}\n"
+            "def app_digest(files): return CANDIDATE_APP_SHA256\n")
+    (root / "backend/evaluation/native_acquisition_v2/qualification.py").write_text(
+        "def current_application_identity(root, *, family):\n"
+        " row=dict(role='current_application_operator_source',family=family,release='" + "1" * 40 + "',"
+        "app_sha256='" + "a" * 64 + "',app_files=1,qualification_sha256='" + "b" * 64 + "',source_only=True,"
+        "native_runner_eligible=False,retained_producer_proof=False,processing_authorized=False,native_approval=False)\n"
+        " return dict(row,application_source=row,authorizes_retail=False,application_operator_sha256='" + "c" * 64 + "')\n")
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", op._CHILD, str(root),
+        json.dumps([[family, "a" * 64, 1]])], stdin=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"}, capture_output=True, timeout=15, check=False)
+    if family == "unreviewed-family":
+        assert result.returncode != 0 and result.stdout == b""
+    else:
+        assert result.returncode == 0 and json.loads(result.stdout) == {
+            "release": "1" * 40, "app_sha256": "a" * 64, "app_files": 1,
+            "qualification_sha256": "b" * 64, "operator_sha256": "c" * 64}
