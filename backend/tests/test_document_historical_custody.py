@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from infra.gcp import schema27_historical_custody as custody
@@ -72,6 +73,82 @@ def test_exact_operator_selection_refuses_before_launch(monkeypatch, field):
     values[index] = "f" * 64 if field == "hash" else Path("/unowned")
     with pytest.raises(custody.CustodyDenied, match="selection"):
         custody.ClosedFinalAdmission(*values)
+
+
+def test_owner_context_consumes_exact_read_only_capsule_without_journal_facade(tmp_path, monkeypatch):
+    from infra.gcp import schema27_coordinator_health_finalizer as original
+    from infra.gcp import schema27_patched_engine_recovery as recovery
+
+    directory, journal = tmp_path / "output", tmp_path / "closed-journal"
+    directory.mkdir(mode=0o700)
+    journal.mkdir(mode=0o700)
+    monkeypatch.setattr(custody, "PLAN", tmp_path / "plan.json")
+    monkeypatch.setattr(custody, "JOURNAL", journal)
+    monkeypatch.setattr(custody, "private", lambda *_: b"owned inert plan port")
+    monkeypatch.setattr(original, "load", lambda *_: SimpleNamespace(digest="a" * 64))
+    calls = []
+    def invoke(mode):
+        calls.append(mode)
+        return owned_envelope(mode)
+    monkeypatch.setattr(custody, "invoke", invoke)
+    closed = custody.ClosedFinalAdmission(custody.PLAN, custody.PLAN_SHA256, journal)
+    context = SimpleNamespace(restored=SimpleNamespace(closed=closed),
+                              identity_profile=SimpleNamespace(digest="b" * 64))
+    value = recovery.owner_context(directory, context)
+    assert not hasattr(closed, "journal")
+    assert calls == ["custody", "custody"]
+    assert value == {
+        "output_root": str(directory), "output_device": directory.stat().st_dev,
+        "output_inode": directory.stat().st_ino, "controller_root": str(recovery.identities.ROOT),
+        "identity_profile_sha256": "b" * 64,
+        "restore_plan_file_sha256": recovery.RESTORE_PLAN_FILE_SHA256,
+        "admission_closure_plan_sha256": "a" * 64, "admission_closure_journal": str(journal),
+        "admission_closure_journal_device": journal.stat().st_dev,
+        "admission_closure_journal_inode": journal.stat().st_ino,
+        "combined_execution_authorized": False, "automatic_replay": False}
+
+
+@pytest.mark.parametrize("kind", ["admission", "completion", "internal", "final"])
+def test_owner_context_preserves_stock_closure_journal_and_fields(tmp_path, monkeypatch, kind):
+    from infra.gcp import schema27_coordinator_health_finalizer as final
+    from infra.gcp import schema27_internal_coordinator_completion as internal
+    from infra.gcp import schema27_native_admission_closure as admission
+    from infra.gcp import schema27_native_admission_completion as completion
+    from infra.gcp import schema27_patched_engine_recovery as recovery
+
+    cls = {"admission": admission.ClosedAdmission, "completion": completion.ClosedAdmissionCompletion,
+           "internal": internal.ClosedInternalAdmission, "final": final.ClosedFinalAdmission}[kind]
+    journal = tmp_path / "stock-journal"
+    journal.mkdir(mode=0o700)
+    closed = object.__new__(cls)
+    closed.plan = SimpleNamespace(digest="a" * 64)
+    closed.journal = SimpleNamespace(directory=journal)
+    closed.journal_path = tmp_path / "must-not-select-duck-typed-path"
+    calls = []
+    monkeypatch.setattr(cls, "verify_custody", lambda self: calls.append(self))
+    context = SimpleNamespace(restored=SimpleNamespace(closed=closed),
+                              identity_profile=SimpleNamespace(digest="b" * 64))
+    value = recovery.owner_context(tmp_path, context)
+    assert calls == [closed]
+    assert value == {
+        "output_root": str(tmp_path), "output_device": tmp_path.stat().st_dev,
+        "output_inode": tmp_path.stat().st_ino, "controller_root": str(recovery.identities.ROOT),
+        "identity_profile_sha256": "b" * 64,
+        "restore_plan_file_sha256": recovery.RESTORE_PLAN_FILE_SHA256,
+        "admission_closure_plan_sha256": "a" * 64, "admission_closure_journal": str(journal),
+        "admission_closure_journal_device": journal.stat().st_dev,
+        "admission_closure_journal_inode": journal.stat().st_ino,
+        "combined_execution_authorized": False, "automatic_replay": False}
+
+
+def test_owner_context_propagates_custody_refusal_before_journal_selection(tmp_path):
+    from infra.gcp import schema27_patched_engine_recovery as recovery
+
+    def refused():
+        raise custody.CustodyDenied("owned_test_custody_refusal")
+    context = SimpleNamespace(restored=SimpleNamespace(closed=SimpleNamespace(verify_custody=refused)))
+    with pytest.raises(custody.CustodyDenied, match="owned_test_custody_refusal"):
+        recovery.owner_context(tmp_path, context)
 
 
 def test_sandbox_has_only_exact_existing_lock_data_exceptions():
@@ -293,7 +370,7 @@ def test_private_proof_requires_owned_exact_regular_bytes(tmp_path, fault):
 
 @pytest.mark.skipif(sys.platform != "darwin" or os.environ.get("HIREWIZ_HISTORICAL_CUSTODY_LOCAL") != "1",
                     reason="explicit macOS operator fixture only; portable CI does not claim native sandbox execution")
-def test_real_five_plan_custody_preserves_private_files_and_original_strict_refusal():
+def test_real_five_plan_custody_preserves_private_files_and_original_strict_refusal(tmp_path):
     from infra.gcp import schema27_coordinator_health_finalizer as original
     from infra.gcp import schema27_patched_engine_recovery as recovery
 
@@ -310,5 +387,17 @@ def test_real_five_plan_custody_preserves_private_files_and_original_strict_refu
     value = closed._read("custody")
     assert restored.verify_custody() == value["restore_complete"]
     assert value["current"] is None and value["restore_parent"]["plan_sha256"] == custody.RESTORE_SHA256
+    journal_state = closed.journal_path.lstat()
+    context = SimpleNamespace(restored=restored, identity_profile=plan.application.identities)
+    owner = recovery.owner_context(tmp_path, context)
+    assert owner["admission_closure_journal"] == str(custody.JOURNAL)
+    assert owner["admission_closure_journal_device"] == journal_state.st_dev
+    assert owner["admission_closure_journal_inode"] == journal_state.st_ino
+    assert owner["admission_closure_plan_sha256"] == closed.plan.digest
+    assert owner["identity_profile_sha256"] == plan.application.identities.digest
+    assert owner["output_device"] == tmp_path.lstat().st_dev and owner["output_inode"] == tmp_path.lstat().st_ino
+    assert owner["automatic_replay"] is False and owner["combined_execution_authorized"] is False
+    assert not hasattr(closed, "journal")
+    assert closed.journal_path.lstat() == journal_state
     assert custody.snapshot() == before
     assert custody.invoke("custody") == value

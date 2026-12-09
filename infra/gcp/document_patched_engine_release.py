@@ -104,7 +104,9 @@ class Probe(source.SourceProbe):
 
     def __init__(self, build, profile, *, read_only_release=False, serving_read=False,
                  root=engine.ROOT, read_budget=None):
-        need(type(profile) is identities.Profile and type(build) is dict
+        from infra.gcp import schema27_historical_custody as custody
+
+        need(type(profile) in {identities.Profile, custody.CompletedIdentity} and type(build) is dict
              and type(read_only_release) is bool and type(serving_read) is bool,
              "patched_engine_probe_scope")
         profile.verify_custody()
@@ -198,8 +200,22 @@ def historical_predecessor(profile, image, metadata):
 
 class MixedSourceBoundary(identities.MixedSourceBoundary):
     """Only this explicit new caller consumes the new qualification profile."""
+    def __init__(self, root, profile, *, completed_identity=None):
+        from infra.gcp import schema27_historical_custody as custody
+
+        if completed_identity is not None:
+            need(type(completed_identity) is custody.CompletedIdentity
+                 and completed_identity.descriptor == profile, "patched_engine_execution_profile_changed")
+            completed_identity.verify_custody()
+        super().__init__(root, profile)
+        self.completed_identity = completed_identity
+
     def verify_document_configuration(self, application):
-        self.last_document_authorization = verify_document_profile(self, application, self.identity_profile)
+        selected = self.identity_profile if self.completed_identity is None else self.completed_identity
+        if self.completed_identity is not None:
+            need(self.completed_identity.descriptor == self.identity_profile, "patched_engine_execution_profile_changed")
+            self.completed_identity.verify_custody()
+        self.last_document_authorization = verify_document_profile(self, application, selected)
         return self.last_document_authorization
 
 

@@ -1,9 +1,16 @@
 """Native Build proof-boundary tests over owned source and read-only ports."""
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
+import io
 import json
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
 from types import SimpleNamespace
 
 import pytest
@@ -93,12 +100,248 @@ def test_same_build_checker_archive_contains_only_explicit_public_helpers(patche
         source_commit=current.commit, source_patched_engine=True)
     assert request["timeout"] == "900s" and len(request["steps"]) == 2
     assert request["options"]["enableStructuredLogging"] is True
+    assert request["options"]["workerRelease"] == qa.WORKER_RELEASE == "2026.09"
     assert request["steps"][0]["entrypoint"] == request["steps"][1]["entrypoint"] == "/bin/bash"
     assert request["steps"][0]["args"][:3] == [qa.DRIVER, "build", "build"]
     assert request["steps"][1]["args"][:2] == [qa.DRIVER, "qa"]
     driver = (root / qa.DRIVER).read_text()
-    assert driver.index("run_controller check") < driver.index('/usr/bin/docker push "$tag"')
+    assert driver.index("run_controller check") < driver.index('"$docker" push "$tag"')
     assert "--network=none" in driver and "CgroupVersion" in driver and "run_controller emit" in driver
+
+
+def patched_build_value(current):
+    from scripts import document_refresh as refresh
+
+    nonce = "a" * 32
+    storage = {"bucket": refresh.PROJECT + "_cloudbuild", "object": refresh.FULL_SOURCE_PREFIX + nonce + "/source.tar.gz",
+               "generation": "1234"}
+    request = refresh.full_source_build_request(nonce, storage, source_revision=True,
+        source_commit=current.commit, source_patched_engine=True)
+    value = request | {"id": "01234567-0123-0123-0123-012345678901", "projectId": refresh.PROJECT,
+        "name": f"projects/{refresh.PROJECT}/locations/{refresh.REGION}/builds/01234567-0123-0123-0123-012345678901",
+        "status": "SUCCESS", "sourceProvenance": {"resolvedStorageSource": storage},
+        "results": {"images": [{"name": request["images"][0], "digest": "sha256:" + "1" * 64}]}}
+    return request, value
+
+
+@pytest.mark.parametrize("release", ["2026.09", "missing", None, "legacy", "regular", "2026.08", 202609, True])
+def test_patched_build_requires_exact_selected_worker_release(patched_source, release):
+    from scripts import document_refresh as refresh
+
+    root, current = patched_source
+    request, value = patched_build_value(current)
+    assert request["options"] == {"logging": "CLOUD_LOGGING_ONLY", "enableStructuredLogging": True,
+                                  "workerRelease": "2026.09"}
+    assert request["timeout"] == "900s"
+    if release == "missing":
+        value["options"].pop("workerRelease")
+    else:
+        value["options"]["workerRelease"] = release
+    def consume():
+        return refresh.build_contract(value, "a" * 32, hashlib.sha256((root / current.dockerfile).read_bytes()).hexdigest(),
+            full_source=True, source_revision=True, source_commit=current.commit, source_patched_engine=True)
+    if release == "2026.09":
+        assert consume()["source_commit"] == current.commit
+    else:
+        with pytest.raises(refresh.RefreshDenied, match="execution_inputs_changed"):
+            consume()
+
+
+def test_exact_pre_pin_helper_preserves_original_request_and_legacy_metadata(patched_source):
+    from fixtures.retained_native_source import local_git
+    from infra.gcp import document_source_patched_engine as engine
+
+    from scripts import document_refresh as refresh
+
+    root, _ = patched_source
+    release = "29268f2e4de3d9c4ef08723a6dd12035a121c358"
+    old_helper = engine.git(engine.ROOT, "show", release + ":" + qa.PATH)
+    assert hashlib.sha256(old_helper).hexdigest() == "23b0adc9e3148a9837ce46ab44e5aa8b7d7a8c8d920521d95a2878a21be3158d"
+    (root / qa.PATH).write_bytes(old_helper)
+    local_git(root, "add", qa.PATH)
+    local_git(root, "-c", "user.name=Owned fixture", "-c", "user.email=fixture@example.invalid", "-c",
+              "commit.gpgsign=false", "commit", "-qm", "Select exact historical pre-pin helper")
+    current = engine.committed(root=root, clean=True)
+    request, value = patched_build_value(current)
+    old_script = ast.parse(engine.git(engine.ROOT, "show", release + ":backend/scripts/document_refresh.py"))
+    original = next(node for node in old_script.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "full_source_build_request")
+    namespace = dict(refresh.__dict__)
+    exec(compile(ast.Module(body=[original], type_ignores=[]), "<retained-publisher>", "exec"), namespace)
+    retained = namespace["full_source_build_request"]("a" * 32, request["source"]["storageSource"],
+        source_revision=True, source_commit=current.commit, source_patched_engine=True)
+    assert request == retained and "workerRelease" not in request["options"]
+    value["options"]["workerRelease"] = "legacy"  # Native default readback was absent from the old request.
+    accepted = refresh.build_contract(value, "a" * 32, hashlib.sha256((root / current.dockerfile).read_bytes()).hexdigest(),
+        full_source=True, source_revision=True, source_commit=current.commit, source_patched_engine=True)
+    assert accepted["source_commit"] == current.commit
+
+
+@pytest.mark.parametrize("fault", ["future", "dynamic", "duplicate", "unknown_unmarked"])
+def test_unknown_selected_worker_release_contract_refuses(patched_source, fault):
+    from fixtures.retained_native_source import local_git
+    from infra.gcp import document_source_patched_engine as engine
+
+    root, _ = patched_source
+    path = root / qa.PATH
+    marker = 'WORKER_RELEASE = "2026.09"\n'
+    raw = path.read_text()
+    replacement = {"future": 'WORKER_RELEASE = "2027.01"\n', "dynamic": 'WORKER_RELEASE = str("2026.09")\n',
+                   "duplicate": marker + marker, "unknown_unmarked": "# unknown unmarked helper\n"}[fault]
+    assert raw.count(marker) == 1
+    path.write_text(raw.replace(marker, replacement, 1))
+    local_git(root, "add", qa.PATH)
+    local_git(root, "-c", "user.name=Owned fixture", "-c", "user.email=fixture@example.invalid", "-c",
+              "commit.gpgsign=false", "commit", "-qm", "Owned invalid worker-release marker")
+    current = engine.committed(root=root, clean=True)
+    from scripts import document_refresh as refresh
+    with pytest.raises(refresh.RefreshDenied, match="worker_release_unverified"):
+        patched_build_value(current)
+
+
+def owned_cli_driver(tmp_path, binary, *, fault="valid"):
+    """Run the real download/hash/extraction guards with owned tool/artifact ports."""
+    content = binary.encode()
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        entry = tarfile.TarInfo("docker/not-the-client" if fault == "member" else "docker/docker")
+        entry.size, entry.mode = len(content), 0o555
+        archive.addfile(entry, io.BytesIO(content))
+    raw = b"not a gzip archive" if fault == "extract" else stream.getvalue()
+    archive_path = tmp_path / "owned-cli.tgz"
+    archive_path.write_bytes(raw)
+    curl = tmp_path / "owned-curl"
+    curl.write_text('''#!/bin/bash
+set -eu
+printf '%s\\n' "$@" > "$OWNED_CURL_LOG"
+if [[ "$OWNED_CLI_FAULT" == download ]]; then printf '%s\\n' "$OWNED_SECRET" >&2; exit 9; fi
+if [[ "$OWNED_CLI_FAULT" == missing ]]; then exit 0; fi
+while [[ "$#" -gt 0 ]]; do
+  if [[ "$1" == --output ]]; then
+    if [[ "$OWNED_CLI_FAULT" == oversized ]]; then
+      set +e
+      dd if=/dev/zero of="$2" bs=1048576 count=90 2>/dev/null
+      result=$?
+      wc -c < "$2" > "$OWNED_SIZE_LOG"
+      exit "$result"
+    fi
+    cp "$OWNED_ARCHIVE" "$2"; exit
+  fi
+  shift
+done
+exit 90
+''')
+    curl.chmod(0o700)
+    checksum = None if sys.platform == "darwin" else shutil.which("sha256sum")
+    if checksum is None:
+        shasum = shutil.which("shasum")
+        assert shasum is not None
+        checksum = shlex.quote(shasum) + " -a 256"
+    else:
+        checksum = shlex.quote(checksum)
+    source = (qa.ROOT / qa.DRIVER).read_text()
+    assert "/usr/bin/docker" not in source  # No fallback can reach the host Docker tool.
+    source = source.replace("/usr/bin/curl", shlex.quote(str(curl)))
+    source = source.replace("/usr/bin/sha256sum", checksum)
+    source = source.replace("/bin/tar", shlex.quote(shutil.which("tar")))
+    source = source.replace("/tmp/hirewiz-build-cli.XXXXXXXX", shlex.quote(str(tmp_path / "owned-cli.XXXXXXXX")))
+    source = source.replace("061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962",
+        "0" * 64 if fault == "archive" else hashlib.sha256(raw).hexdigest())
+    source = source.replace("f71558dcbb6c2e028fc5c7cf67270ef6fafd9cc865570b73700d405b2c2ebc02",
+        "0" * 64 if fault == "binary" else hashlib.sha256(content).hexdigest())
+    driver = tmp_path / "driver.sh"
+    driver.write_text(source)
+    env = {"OWNED_ARCHIVE": str(archive_path), "OWNED_CURL_LOG": str(tmp_path / "curl-calls"),
+           "OWNED_CLI_FAULT": fault, "OWNED_SIZE_LOG": str(tmp_path / "download-bytes")}
+    return driver, env
+
+
+@pytest.mark.parametrize("original,removal,result", [(0, 0, 0), (0, 7, 1), (3, 0, 3), (3, 7, 3)])
+def test_actual_exit_trap_cleans_cli_even_when_container_removal_fails(tmp_path, original, removal, result):
+    scratch = tmp_path / "owned-private-client"
+    scratch.mkdir(mode=0o700)
+    (scratch / "docker").write_text("owned client fixture")
+    docker = tmp_path / "owned-container-removal"
+    docker.write_text("#!/bin/bash\nprintf 'private-removal-error\\n' >&2\nexit " + str(removal) + "\n")
+    docker.chmod(0o700)
+    source = (qa.ROOT / qa.DRIVER).read_text()
+    start, end = source.index("cleanup() {"), source.index("trap cleanup EXIT")
+    # Exercise the actual production EXIT function, including set-e semantics;
+    # the owned operation fails without needing a daemon or the /workspace path.
+    script = "set -euo pipefail\ncreated=true\nname=owned\ncli_scratch=" + shlex.quote(str(scratch))
+    script += "\ndocker=" + shlex.quote(str(docker)) + "\n" + source[start:end]
+    script += "trap cleanup EXIT\nexit " + str(original) + "\n"
+    value = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, timeout=5)
+    assert value.returncode == result and value.stdout == value.stderr == "" and not scratch.exists()
+
+
+@pytest.mark.parametrize("fault,expected", [("download", "cli_download"), ("oversized", "cli_download"), ("missing", "cli_archive"),
+    ("archive", "cli_archive"), ("extract", "cli_extract"), ("member", "cli_extract"), ("binary", "cli_binary")])
+def test_unverified_download_never_executes_client_and_removes_owned_scratch(tmp_path, fault, expected):
+    sentinel = tmp_path / "executed"
+    binary = "#!/bin/bash\nprintf executed > " + shlex.quote(str(sentinel)) + "\n"
+    driver, env = owned_cli_driver(tmp_path, binary, fault=fault)
+    result = subprocess.run(["/bin/bash", str(driver), "build", "build"], capture_output=True, text=True, timeout=5,
+        env={"PATH": "/usr/bin:/bin", "HOSTNAME": "a" * 12, "OWNED_SECRET": "private-error-must-not-log", **env})
+    assert result.returncode == 1 and result.stdout == ""
+    assert result.stderr == "document_cloud_build_preflight_" + expected + "\n"
+    assert not sentinel.exists() and (tmp_path / "owned-cli.tgz").is_file()
+    assert not any(path.is_dir() for path in tmp_path.glob("owned-cli.*"))
+    if fault == "oversized":
+        assert 0 < int((tmp_path / "download-bytes").read_text()) <= 83886080
+
+
+@pytest.mark.parametrize("fault,facts,expected", [
+    ("valid", "amd64 linux 2", None), ("valid", "x86_64 linux 2", None),
+    ("arguments", "amd64 linux 2", "arguments"), ("build_arguments", "amd64 linux 2", "build_arguments"),
+    ("hostname", "amd64 linux 2", "hostname"), ("self_inspect", "amd64 linux 2", "self_inspect"),
+    ("builder_inspect", "amd64 linux 2", "builder_inspect"), ("self_builder", "amd64 linux 2", "self_builder"),
+    ("docker_info", "amd64 linux 2", "docker_info"), ("valid", "arm64 linux 2", "architecture"),
+    ("valid", "amd64 windows 2", "operating_system"), ("valid", "amd64 linux 1", "cgroup"),
+    ("valid", "amd64 linux 02", "cgroup"), ("valid", "amd64  linux 2", "runtime_shape"),
+    ("valid", "amd64 linux 2\nprivate-value", "runtime_shape"),
+])
+def test_actual_shell_preflight_reports_only_fixed_codes_with_owned_docker_ports(tmp_path, fault, facts, expected):
+    secret = "private-value-must-not-be-logged"
+    binary = '''#!/bin/bash
+set -eu
+printf '%s\\n' "$1" >> "$OWNED_LOG"
+case "$1" in
+  inspect) op=self_inspect;;
+  image) op=builder_inspect;;
+  info) op=docker_info;;
+  build) printf 'owned_fake_build_reached\\n'; exit 0;;
+  *) exit 90;;
+esac
+if [[ "$OWNED_FAULT" == "$op" ]]; then printf '%s\\n' "$OWNED_SECRET" >&2; exit 9; fi
+if [[ "$op" == docker_info ]]; then printf '%s\\n' "$OWNED_FACTS";
+elif [[ "$OWNED_FAULT" == self_builder && "$op" == self_inspect ]]; then printf 'sha256:different\\n';
+else printf 'sha256:owned-builder\\n'; fi
+'''
+    driver, env = owned_cli_driver(tmp_path, binary)
+    log = tmp_path / "calls"
+    argv = ["build"] if fault == "arguments" else ["build", "push" if fault == "build_arguments" else "build"]
+    result = subprocess.run(["/bin/bash", str(driver), *argv], capture_output=True, text=True, timeout=5,
+        env={"PATH": "/usr/bin:/bin", "HOSTNAME": secret if fault == "hostname" else "a" * 12,
+             "OWNED_LOG": str(log), "OWNED_FAULT": fault, "OWNED_FACTS": facts, "OWNED_SECRET": secret, **env})
+    calls = log.read_text().splitlines() if log.exists() else []
+    assert secret not in result.stdout + result.stderr and "private-value" not in result.stdout + result.stderr
+    if expected:
+        assert result.returncode == 1 and result.stdout == ""
+        assert result.stderr == "document_cloud_build_preflight_" + expected + "\n"
+        assert "build" not in calls
+    else:
+        assert result.returncode == 0 and result.stderr == "" and result.stdout == "owned_fake_build_reached\n"
+        assert calls == ["inspect", "image", "info", "build"]
+    assert not any(path.is_dir() for path in tmp_path.glob("owned-cli.*"))
+    curl_log = tmp_path / "curl-calls"
+    if curl_log.exists():
+        arguments = curl_log.read_text().splitlines()
+        assert arguments[arguments.index("--proto") + 1] == "=https"
+        assert arguments[arguments.index("--proto-redir") + 1] == "=https"
+        assert arguments[arguments.index("--retry") + 1] == "0"
+        assert arguments[arguments.index("--max-time") + 1] == "60"
+        assert arguments[arguments.index("--max-filesize") + 1] == "83886080"
 
 
 def test_shared_scratch_requires_real_restricted_child_roundtrip(tmp_path, monkeypatch):

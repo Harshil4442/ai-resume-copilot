@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from infra.gcp import document_patched_engine_release as patched
 from infra.gcp import schema27_mixed_app_successor as mixed
@@ -106,6 +107,12 @@ def _application_contract(descriptor):
 
 class SourceBoundary(patched.MixedSourceBoundary):
     """Existing patched native worker proof, with explicit old/R02 app sources."""
+    def verify_document_configuration(self, application):
+        selected = mixed.execution_profile(self)
+        result = patched.verify_document_profile(self, application, selected)
+        self.last_document_authorization = result
+        return result
+
     def verify_source_image(self, *, release, image_digest, build_id, ci_run_id):
         self.descriptor = qualify_selected(self.root, release)
         _application_contract(self.descriptor).verify_native_ci(self, ci_run_id)
@@ -113,28 +120,35 @@ class SourceBoundary(patched.MixedSourceBoundary):
                                             build_id=build_id, ci_run_id=ci_run_id)
 
 
-def build_boundary(root, target_root, prior_root, profile):
+def build_boundary(root, target_root, prior_root, profile, *, completed_identity=None):
     # Refuse a foreign controller before the stock constructor can load auth.
     _origin(root)
     need(type(profile) is identities.Profile, "profile_kind")
-    boundary = mixed.NativeBoundary(root, target_root, prior_root, profile)
-    boundary.observer = SourceBoundary(boundary.target_root, profile)
-    boundary.prior_observer = SourceBoundary(boundary.prior_root, profile)
+    if completed_identity is not None:
+        mixed.execution_profile(SimpleNamespace(identity_profile=profile, completed_identity=completed_identity))
+    options = {} if completed_identity is None else {"completed_identity": completed_identity}
+    boundary = mixed.NativeBoundary(root, target_root, prior_root, profile, **options)
+    boundary.observer = SourceBoundary(boundary.target_root, profile, **options)
+    boundary.prior_observer = SourceBoundary(boundary.prior_root, profile, **options)
     return boundary
 
 
 def _selected(boundary):
     need(type(boundary) is mixed.NativeBoundary, "exact_native_owner")
     _origin(boundary.root)
+    mixed.execution_profile(boundary)
     for observer, root in ((boundary.observer, boundary.target_root),
                            (boundary.prior_observer, boundary.prior_root)):
         need(type(observer) is SourceBoundary and observer.root == root
-             and observer.identity_profile == boundary.identity_profile,
+             and observer.identity_profile == boundary.identity_profile
+             and getattr(observer, "completed_identity", None) is getattr(boundary, "completed_identity", None),
              "patched_observer_required")
+        mixed.execution_profile(observer)
 
 
 def execute(mode, plan, boundary, journal):
     _selected(boundary)
+    mixed.bind_current_adoption(plan, journal, boundary)
     # In particular, no alternate stage/traffic builder or reconciliation path.
     return mixed.execute(mode, plan, boundary, journal)
 
@@ -148,6 +162,8 @@ def main():
     parser.add_argument("--identity-profile-sha256", required=True)
     parser.add_argument("--capture-config", type=Path)
     parser.add_argument("--capture-config-sha256")
+    parser.add_argument("--current-adoption-catalogue", type=Path)
+    parser.add_argument("--current-adoption-catalogue-sha256")
     args = parser.parse_args()
     boundary = None
     try:
@@ -155,14 +171,17 @@ def main():
         read = app.bridge.bridge.app26.initial._read_pinned
         profile = identities.Profile.from_dict(rolling.release._json(read(
             args.identity_profile, args.identity_profile_sha256)))
-        profile.verify_custody()
-        boundary = build_boundary(args.root, args.target_root, args.prior_root, profile)
+        completed = mixed.selected_completed_identity(profile, args.current_adoption_catalogue,
+                                                       args.current_adoption_catalogue_sha256)
+        options = {} if completed is None else {"completed_identity": completed}
+        boundary = build_boundary(args.root, args.target_root, args.prior_root, profile, **options)
         _selected(boundary)
         if args.mode == "capture":
             pins, options = app.bridge._capture_config(read(args.capture_config, args.capture_config_sha256))
             need(set(options) == {"controller_ci_run_id", "nonce", "workers_release"}, "app_only_options")
             plan = boundary.capture(*pins, **options, journal_directory=args.journal)
             boundary.journal = app.bridge._bind_new(plan, args.journal)
+            mixed.bind_current_adoption(plan, boundary.journal, boundary, create=True)
             boundary.verify_global(plan)
             result = {"status": "patched_document_app_captured", "native_mutations": 0,
                       "plan_sha256": app.bridge._write_plan(args.plan, plan)}

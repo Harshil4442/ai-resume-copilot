@@ -149,12 +149,16 @@ def private(path, expected=None, *, empty=False):
     need(path.is_absolute() and path.resolve() == path, "private_path")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
-        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
-             and stat.S_IMODE(info.st_mode) == 0o600 and (0 if empty else 1) <= info.st_size <= MAX_BYTES,
-             "private_file")
+        _private_info(info, empty=empty)
         raw = stream.read(MAX_BYTES + 1)
     need(len(raw) == info.st_size and (expected is None or digest(raw) == expected), "private_hash")
     return raw
+
+
+def _private_info(info, *, empty=False):
+    need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+         and stat.S_IMODE(info.st_mode) == 0o600 and (0 if empty else 1) <= info.st_size <= MAX_BYTES,
+         "private_file")
 
 
 def git(root, *args):
@@ -477,6 +481,607 @@ class ClosedFinalAdmission:
 
     def verify_current(self):
         return self._read("observe")["current"]
+
+
+# A distinct, explicitly selected content consumer. These are semantic history
+# pins, not a claim that a macOS device number survives a restart. The private
+# baseline/catalogues and host UUIDs never enter the source archive.
+COMPLETED_PROFILE = EVIDENCE / "20261124/expired-v5-refresh-preparation-5941ej6c/identity-profile.canonical.json"
+COMPLETED_PROFILE_SHA = "78dbd6e62d4d289bf7370b68d05195cb5beba5a0952d0d6809ed7ff3f7b4b637"
+COMPLETED_CAPSULE = EVIDENCE / "20261208/historical-custody-local-validation/frozen-custody-capsule.json"
+COMPLETED_CAPSULE_SHA = "d0d38808019a8d306b29e4177a4235385cd6b2a399ef997b2e308548266b1946"
+COMPLETED_COMPOSITION = EVIDENCE / "20261208/historical-custody-local-validation/actual-typed-custody-composition.json"
+COMPLETED_COMPOSITION_SHA = "5768bd39550305bf9303263638d0ab611b77346ae2aa080e87e006bab4dbd36d"
+STAGE_SUMMARY = EVIDENCE / "20261119/api-iam-apply-preparation-rx1utxe9/API_IDENTITY_STAGE_SUMMARY.json"
+STAGE_SUMMARY_SHA = "2639474e9094fa6fba2e9d6735715e3633a7f68b6d7be401d3ce349a06f08989"
+PROMOTION_SUMMARY = EVIDENCE / "20261119/api-identity-promotion-readerfix-2g7n7crr/PROMOTED_IDENTITY_SUMMARY.json"
+PROMOTION_SUMMARY_SHA = "60f9aa1594661eb62d0d8a5d761b47e90912fafb23bf75de3fa172d6d1dd1ef0"
+CURRENT_BASELINE = EVIDENCE / "20261209/reboot-device-custody-diagnosis/CURRENT_ADOPTION.json"
+CURRENT_BASELINE_SHA = "c3517d7e34f086b2823a1a1d634cade78b5f679df0694a8b64d9bbf4a47dc24c"
+DIAGNOSIS = CURRENT_BASELINE.parent / "ROOT_REBOOT_DEVICE_DIAGNOSIS.json"
+DIAGNOSIS_SHA = "e81417d014ee8eba370b0732f8e448facfc4703b543f50e49c2e42e3cc489437"
+ADOPTION_KIND = "hirewiz_completed_receipt_current_adoption_v1"
+# This controller-only authorization reader is transitively pinned by this
+# already-qualified helper; no dependency is omitted to preserve a file count.
+COMPLETED_AUTHORIZATION_SHA = "750beafef5ba2799e9ad13624d86bc217529ea25a378ab9edf609de55d612184"
+
+
+def _json_private(path, stamp):
+    return json.loads(private(path, stamp), object_pairs_hook=pairs)
+
+
+def _completed_authorization_source():
+    from infra.gcp import schema27_mixed_document_proof as authorization
+    from infra.gcp import schema27_mixed_identity_profile as identities
+
+    path = identities.ROOT / "infra/gcp/schema27_mixed_document_proof.py"
+    need(path.resolve() == path and Path(authorization.__file__).resolve() == path
+         and digest(path.read_bytes()) == COMPLETED_AUTHORIZATION_SHA, "adoption_authorization_code_changed")
+
+
+def _without_devices(value):
+    """Compare content/inodes across explicit CURRENT catalogues, never volumes."""
+    if isinstance(value, dict):
+        return {key: _without_devices(item) for key, item in value.items() if key != "device"}
+    if isinstance(value, list):
+        # snapshot's file and lock identities are [device, inode, sha256].
+        if len(value) == 3 and type(value[0]) is int and type(value[1]) is int and type(value[2]) is str:
+            return ["current-device", value[1], value[2]]
+        return [_without_devices(item) for item in value]
+    return value
+
+
+def _adoption_shape(value):
+    need(type(value) is dict and set(value) == {"kind", "diagnosis_sha256", "snapshot", "current_volume_metadata",
+        "historical_volume_continuity_claimed", "all_historical_file_bytes_unchanged_claimed",
+        "native_approval", "processing_authorized", "mutation_authorized"}
+        and value["kind"] == ADOPTION_KIND and value["diagnosis_sha256"] == DIAGNOSIS_SHA
+        and all(value[key] is False for key in ("historical_volume_continuity_claimed",
+            "all_historical_file_bytes_unchanged_claimed", "native_approval", "processing_authorized", "mutation_authorized"))
+        and type(value["snapshot"]) is dict and set(value["snapshot"]) == {"chain", "locks", "private", "journals"}
+        and type(value["current_volume_metadata"]) is dict, "adoption_shape")
+
+
+def _volume_metadata(*, run=subprocess.run, platform=None, evidence=EVIDENCE, mount=Path("/System/Volumes/Data")):
+    """Actual local read only; no credentials, provider calls or shell expansion."""
+    import plistlib
+
+    need((sys.platform if platform is None else platform) == "darwin", "adoption_macos_volume_required")
+    need(mount.resolve() == mount and evidence.resolve() == evidence
+        and stat.S_ISDIR(mount.stat(follow_symlinks=False).st_mode)
+        and evidence.stat(follow_symlinks=False).st_dev == mount.stat(follow_symlinks=False).st_dev,
+        "adoption_evidence_mount")
+    result = run(["/usr/sbin/diskutil", "info", "-plist", str(mount)],
+        env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, stdin=subprocess.DEVNULL,
+        capture_output=True, timeout=15, check=False)
+    need(result.returncode == 0 and 0 < len(result.stdout) <= 262144, "adoption_volume_read")
+    value = plistlib.loads(result.stdout)
+    keys = {"APFSVolumeGroupID", "DeviceIdentifier", "DiskUUID", "FilesystemType", "MountPoint", "VolumeUUID"}
+    need(all(type(value.get(key)) is str and value[key] for key in keys)
+        and value["MountPoint"] == str(mount), "adoption_volume_metadata")
+    return {key: value[key] for key in keys}
+
+
+def _current_snapshot():
+    value = snapshot()
+    del value["pid"]
+    need(_snapshot_device(value) == EVIDENCE.stat(follow_symlinks=False).st_dev, "adoption_journal_mount")
+    return value
+
+
+def _snapshot_device(value):
+    devices = []
+    for rows in (value["private"], value["locks"]):
+        devices.extend(row[0] for row in rows.values())
+    for journal in value["journals"].values():
+        devices.append(journal["device"])
+        devices.extend(row[0] for row in journal["files"].values())
+    need(devices and all(type(number) is int for number in devices) and len(set(devices)) == 1,
+         "adoption_single_current_mount")
+    return devices[0]
+
+
+def _validate_current_catalogue(catalogue, baseline, observed, volume):
+    _adoption_shape(catalogue)
+    _adoption_shape(baseline)
+    _snapshot_device(observed)
+    need(canonical(catalogue["snapshot"]) == canonical(observed), "adoption_current_catalogue_changed")
+    need(canonical(_without_devices(catalogue["snapshot"])) == canonical(_without_devices(baseline["snapshot"])),
+         "adoption_content_or_inode_changed")
+    stable_volume = {key: item for key, item in volume.items() if key != "DeviceIdentifier"}
+    baseline_volume = {key: item for key, item in baseline["current_volume_metadata"].items() if key != "DeviceIdentifier"}
+    need(canonical(catalogue["current_volume_metadata"]) == canonical(volume)
+         and canonical(stable_volume) == canonical(baseline_volume), "adoption_current_volume_changed")
+
+
+class _CompletedRecords:
+    """A read-only view, never a Journal and never a mutation ownership token."""
+    def __init__(self, directory, plan, catalogue):
+        from dataclasses import asdict
+
+        self.directory = Path(directory)
+        self.plan_hash = plan.digest if hasattr(plan, "digest") else digest(canonical(asdict(plan)))
+        need(str(self.directory) in catalogue["journals"], "adoption_journal_selection")
+        self._files = catalogue["journals"][str(self.directory)]["files"]
+
+    def read(self, name):
+        import re
+
+        need(type(name) is str and re.fullmatch(r"[a-z0-9.-]{1,100}", name), "adoption_record_name")
+        found = self._files.get(name + ".json")
+        if found is None:
+            return None
+        value = _json_private(self.directory / (name + ".json"), found[2])
+        need(type(value) is dict and value.get("plan_sha256") == self.plan_hash, "adoption_record_plan")
+        return value
+
+    def claimed(self, name):
+        return name + ".claim" in self._files
+
+
+def _safe_identity_data(profile):
+    """Same safe fields as public_export, without asserting its old Journal ran."""
+    from infra.gcp import schema27_mixed_identity_profile as identities
+
+    plan = profile.promotion
+    return identities.PublishedProfile(profile.transition.old_api, profile.transition.new_api,
+        {name: value["uid"] for name, value in plan.before["services"].items()},
+        {name: identities.rolling.sha(identities.policy_content(plan.before["callers"][name]))
+            for name in identities.readback.DOCUMENTS},
+        {name: identities.rolling.sha(identities.policy_content(plan.handoff["callers"][name]))
+            for name in identities.readback.DOCUMENTS},
+        {name: {"role": "roles/run.invoker", "add_member": "serviceAccount:" + profile.transition.new_api.email,
+            "condition": None} for name in identities.readback.DOCUMENTS},
+        {"release": plan.controller["release"], "promotion_code_sha256": plan.controller["promotion_sha256"],
+            "plan_sha256": plan.digest, "receipt_sha256": profile.receipt_sha256})
+
+
+def _identity_receipts(profile, catalogue, *, summary_refs=None):
+    from dataclasses import asdict
+
+    from infra.gcp import schema27_api_identity_operator as operator
+    from infra.gcp import schema27_api_identity_promotion as promotion
+
+    profile.validate()
+    plan = profile.promotion
+    before = _CompletedRecords(plan.predecessor.journal_location["path"], plan.predecessor, catalogue)
+    after = _CompletedRecords(plan.journal_location["path"], plan, catalogue)
+    for current, selected in ((before, plan.predecessor), (after, plan)):
+        need(current.read("binding") == selected.journal_location | {"plan_sha256": selected.digest}
+             and current.read("plan") == {"plan": asdict(selected), "plan_sha256": selected.digest}, "adoption_original_binding")
+        need(not any(current.claimed(phase + ".started") or current.read(phase + ".started") is not None
+            for phase in operator.PHASES[1:]), "adoption_rollback_started")
+    need(operator._verify_receipt(plan.predecessor, before, "stage") == plan.predecessor_receipt
+         and operator.rolling.sha({name: before.read(name) for name in ("stage.started", "stage.ack", "stage.checked")})
+             == plan.predecessor_records_sha256, "adoption_predecessor_receipts")
+    receipt = promotion.verify_receipt(plan, after, "promote")
+    need(operator.rolling.sha(receipt) == profile.receipt_sha256, "adoption_promotion_receipt")
+    refs = ((STAGE_SUMMARY, STAGE_SUMMARY_SHA), (PROMOTION_SUMMARY, PROMOTION_SUMMARY_SHA)) if summary_refs is None else summary_refs
+    stage = _json_private(*refs[0])["A_stage"]
+    promoted = _json_private(*refs[1])
+    need(digest(private(before.directory / "stage.checked.json")) == stage["checked_receipt_sha256"]
+         and digest(private(after.directory / "promote.checked.json")) == promoted["checked_receipt_sha256"]
+         and before.read("stage.ack")["name"] == stage["native_operation"]
+         and after.read("promote.ack")["name"] == promoted["native_operation"]
+         and promoted["status"] == "identity_promoted_and_stock_readback_verified", "adoption_independent_receipt_pins")
+    return receipt
+
+
+def _restore_receipts(plan, view, complete):
+    """Original completed restore semantics, read without constructing its writer."""
+    from infra.gcp import schema27_staged_restore as restore
+
+    need(view.read("complete") == complete and complete.get("all_homogeneous_source70") is True,
+         "adoption_restore_complete")
+    for pin in plan.services:
+        started, ack, staged = restore._record(plan, view, pin, "restore-stage")
+        _, _, checked = restore._record(plan, view, pin, "restore-route")
+        need(started is not None and ack is not None and staged is not None
+             and staged.get("health_verified") is True and staged.get("operation_ack_retained") is True
+             and staged.get("replay_authorized") is False and staged.get("service_uid") == pin.before["service_uid"]
+             and staged.get("generation") == pin.before["generation"] + 1
+             and staged.get("traffic") == restore._stage_traffic(plan, pin)
+             and checked is not None and checked.get("health_verified") is True
+             and checked.get("operation_ack_retained") is True and checked.get("replay_authorized") is False
+             and checked.get("service_uid") == pin.before["service_uid"]
+             and checked.get("generation") == pin.before["generation"] + 2
+             and checked.get("traffic") == list(pin.traffic) and checked.get("revision") == pin.revision
+             and checked.get("prior_revision_uid") == pin.prior_revision_uid
+             and checked.get("staged_revision_uid") == pin.staged_revision_uid
+             and staged.get("revision") == pin.revision
+             and staged.get("revision_uid") == checked.get("revision_uid")
+             and staged.get("template_public_sha256") == checked.get("template_public_sha256")
+             and complete["services"].get(pin.service) == {key: value for key, value in checked.items()
+                if key not in {"health_verified", "operation_ack_retained", "replay_authorized", "plan_sha256"}},
+             "adoption_restore_receipt")
+    need(complete == {"kind": restore.PROOF, "services": complete["services"], "all_homogeneous_source70": True,
+        "forward_release_authorized": False, "acceptance_freshness_authorized": False,
+        "payment_activation_authorized": False, "replay_authorized": False, "plan_sha256": plan.digest},
+        "adoption_restore_scope")
+
+
+@dataclass(frozen=True)
+class CompletedIdentity:
+    """New maintenance data backed by explicit current adoption, not old custody."""
+    adoption: object = field(repr=False)
+
+    @property
+    def publication(self):
+        return _safe_identity_data(self.adoption.original_profile)
+
+    @property
+    def promotion(self):
+        return self.adoption.original_profile.promotion
+
+    @property
+    def digest(self):
+        # The descriptor is unchanged; current adoption is a separate binding.
+        # This is NOT an assertion that the old filesystem Journal verified.
+        return self.descriptor.digest
+
+    @property
+    def descriptor(self):
+        return self.adoption.original_profile
+
+    @property
+    def adoption_reference(self):
+        return {"path": str(self.adoption.catalogue_path), "sha256": self.adoption.catalogue_sha256}
+
+    @property
+    def transition(self):
+        return self.descriptor.transition
+
+    def validate(self):
+        need(type(self) is CompletedIdentity and type(self.adoption) is CompletedAdoption, "adoption_identity_type")
+        self.publication.validate()
+        _completed_authorization_source()
+
+    def verify_custody(self):
+        self.validate()
+        return self.adoption.verify()["identity_receipt"]
+
+    def identity(self, service):
+        return self.publication.identity(service)
+
+    def legacy_policy_component(self, name, actual):
+        return self.publication.legacy_policy_component(name, actual)
+
+    def verify_principals(self, reader):
+        self.verify_custody()
+        _completed_principals(self.publication, reader)
+
+
+def _completed_principals(publication, reader):
+    for identity in (publication.shared, publication.api):
+        need(identity.matches(reader(identity.email)), "adoption_native_principal_changed")
+
+
+def completed_recovery_context(profile, context):
+    from infra.gcp import schema27_patched_engine_recovery as recovery
+
+    return (recovery.selected(context) and type(profile) is CompletedIdentity
+            and context.identity_profile == profile and type(context.restored) is CompletedRestore
+            and context.restored.adoption is profile.adoption)
+
+
+def completed_adoption_binding(profile, descriptor):
+    """Payload for a NEW owned journal; caller still verifies custody/preimages.
+
+    This pure descriptor does not write a record or authorize an operation.
+    Keep it separate from the unchanged serialized original Profile/Plan.
+    """
+    from infra.gcp import schema27_mixed_identity_profile as identities
+
+    need(type(profile) is CompletedIdentity and type(descriptor) is identities.Profile
+        and profile.descriptor == descriptor, "adoption_execution_descriptor_changed")
+    profile.validate()
+    return {"kind": "hirewiz_completed_receipt_execution_binding_v1", "identity_profile_sha256": descriptor.digest,
+        "current_catalogue": profile.adoption_reference, "historical_volume_continuity_claimed": False,
+        "native_approval": False, "processing_authorized": False, "mutation_authorized": False}
+
+
+def verify_completed_adoption_binding(record, profile, descriptor, plan_sha256):
+    expected = completed_adoption_binding(profile, descriptor) | {"plan_sha256": plan_sha256}
+    need(canonical(record) == canonical(expected), "adoption_execution_binding_changed")
+
+
+@dataclass(frozen=True)
+class CompletedAdmission:
+    adoption: object = field(repr=False)
+
+    @property
+    def plan(self):
+        return self.adoption.plans[0]
+
+    @property
+    def journal_path(self):
+        return JOURNAL
+
+    @property
+    def restore_parent(self):
+        return self.adoption.capsule["restore_parent"]
+
+    @property
+    def parent_restore_plan_sha256(self):
+        return RESTORE_SHA256
+
+    @property
+    def parent_restore_complete_sha256(self):
+        return self.restore_parent["complete_sha256"]
+
+    def verify_custody(self):
+        return self.adoption.verify()["complete"]
+
+    def verify_current(self):
+        self.verify_custody()
+        from infra.gcp import schema27_coordinator_health_finalizer as finalizer
+
+        boundary = finalizer.NativeBoundary()
+        try:
+            return _completed_current(self.adoption, boundary)
+        finally:
+            boundary.close()
+            self.verify_custody()
+
+
+def _completed_current(adoption, boundary):
+    """Same fresh native metadata guards as frozen34, with read-only parent data."""
+    from infra.gcp import schema27_coordinator_health_finalizer as finalizer
+
+    final, history, completed, api_plan, _ = adoption.plans
+    complete = adoption.capsule["complete"]
+    original, prior, rolling = finalizer.original, finalizer.prior, finalizer.rolling
+    api_pin = next(pin for pin in api_plan.services if pin.service == finalizer.API)
+    api = prior.exact_changed(boundary, api_pin, api_plan, "route")
+    need(api == complete["services"][finalizer.API], "adoption_native_api_changed")
+    need(original.projection(boundary.service(finalizer.ANALYSIS), finalizer.ANALYSIS) == final.analysis,
+         "adoption_native_analysis_changed")
+    route = adoption.views[1].read("route.ack")
+    operation = boundary.operation(route["operation"])
+    need(operation.get("done") is True and "error" not in operation, "adoption_route_not_ready")
+    pin = completed.coordinator
+    value = boundary.service(finalizer.COORDINATOR)
+    original.ready(value, finalizer.COORDINATOR)
+    expected = original.desired(boundary, pin)
+    need(value["uid"] == pin.before["service_uid"]
+        and int(value["generation"]) == pin.before["generation"] + 2
+        and original.projection(value, finalizer.COORDINATOR)["static_public_sha256"] == pin.before["static_public_sha256"]
+        and original.normalize(value["template"], finalizer.COORDINATOR) == expected
+        and finalizer.logical_traffic(rolling.pinned_traffic(finalizer.COORDINATOR, value))
+            == finalizer.logical_traffic(original.traffic(completed, pin, "route"))
+        and rolling.short_revision(value["latestCreatedRevision"], finalizer.COORDINATOR) == pin.revision,
+        "adoption_native_coordinator_changed")
+    revision = boundary.revision(finalizer.COORDINATOR, pin.revision)
+    need(revision is not None and any(row.get("type") == "Ready" and row.get("state") == "CONDITION_SUCCEEDED"
+        for row in revision.get("conditions", [])) and finalizer.restore.identities.readback.application.template(revision, revision=True)
+            == {key: item for key, item in expected.items() if key != "revision"}, "adoption_native_revision_changed")
+    tags = [row for row in value.get("trafficStatuses", []) if row.get("tag") == completed.tag]
+    need(value.get("ingress") == "INGRESS_TRAFFIC_INTERNAL_ONLY" and len(tags) == 1
+        and tags[0].get("uri", "").rstrip("/") == final.target
+        and value.get("uri", "").rstrip("/") == final.audience
+        and finalizer.old.health_source(completed, value) == history.health_source, "adoption_native_internal_target_changed")
+    observed = {finalizer.API: api, finalizer.COORDINATOR: original.projection(value, finalizer.COORDINATOR)
+        | {"revision_uid": revision["uid"], "prior_revision_uid": pin.prior_uid}}
+    need(observed == complete["services"], "adoption_native_current_changed")
+    return observed
+
+
+@dataclass(frozen=True)
+class CompletedRestore:
+    adoption: object = field(repr=False)
+
+    @property
+    def plan(self):
+        return self.adoption.plans[-1]
+
+    @property
+    def application_plan(self):
+        return self.plan.application
+
+    @property
+    def profile(self):
+        return CompletedIdentity(self.adoption)
+
+    @property
+    def closed(self):
+        return CompletedAdmission(self.adoption)
+
+    def verify_custody(self):
+        return self.adoption.verify()["restore_complete"]
+
+    def verify_current(self):
+        self.verify_custody()
+        return self.closed.verify_current()
+
+
+class CompletedAdoption:
+    """Explicit runtime input; no automatic fallback from a refused old Journal."""
+    def __init__(self, *, catalogue_path, catalogue_sha256):
+        from infra.gcp import schema27_coordinator_health_finalizer as finalizer
+        from infra.gcp import schema27_mixed_identity_profile as identities
+
+        need(type(catalogue_sha256) is str and len(catalogue_sha256) == 64
+             and all(c in "0123456789abcdef" for c in catalogue_sha256), "adoption_catalogue_pin_required")
+        self.catalogue_path, self.catalogue_sha256 = Path(catalogue_path), catalogue_sha256
+        self.catalogue = _json_private(self.catalogue_path, catalogue_sha256)
+        self.baseline = _json_private(CURRENT_BASELINE, CURRENT_BASELINE_SHA)
+        _adoption_shape(self.catalogue)
+        _adoption_shape(self.baseline)
+        need(canonical(_without_devices(self.catalogue["snapshot"])) == canonical(_without_devices(self.baseline["snapshot"])),
+             "adoption_input_graph_changed")
+        _completed_authorization_source()
+        diagnosis = _json_private(DIAGNOSIS, DIAGNOSIS_SHA)
+        need(diagnosis["historical_volume_UUID_observed"] is False
+             and diagnosis["current_UUID_does_not_prove_historical_volume_continuity"] is True,
+             "adoption_diagnosis_scope")
+        self.original_profile = identities.Profile.from_dict(_json_private(COMPLETED_PROFILE, COMPLETED_PROFILE_SHA))
+        self.capsule = parse_result(private(COMPLETED_CAPSULE, COMPLETED_CAPSULE_SHA), "custody")
+        composition = _json_private(COMPLETED_COMPOSITION, COMPLETED_COMPOSITION_SHA)
+        need(composition["completed_frozen_capsule_sha256"] == self.capsule["sha256"]
+            and composition["profile_sha256"] == COMPLETED_PROFILE_SHA
+            and composition["fresh_native_current_claimed"] is False and composition["native_mutations"] == 0,
+            "adoption_completed_semantic_evidence")
+        modules = (finalizer, finalizer.old, finalizer.prior, finalizer.original, finalizer.restore)
+        chain = self.catalogue["snapshot"]["chain"]
+        need(len(chain) == len(modules), "adoption_plan_graph")
+        self.plans = tuple(module.load(private(Path(item["path"]), item["sha256"]), item["sha256"])
+                           for module, item in zip(modules, chain, strict=True))
+        self.views = tuple(_CompletedRecords(plan.journal_location["path"], plan, self.catalogue["snapshot"])
+                           for plan in self.plans)
+        self.verify()
+
+    def verify(self):
+        from dataclasses import asdict
+
+        from infra.gcp import schema27_coordinator_health_finalizer as finalizer
+
+        need(canonical(_json_private(self.catalogue_path, self.catalogue_sha256)) == canonical(self.catalogue)
+            and canonical(_json_private(CURRENT_BASELINE, CURRENT_BASELINE_SHA)) == canonical(self.baseline),
+            "adoption_catalogue_replaced")
+        need(parse_result(private(COMPLETED_CAPSULE, COMPLETED_CAPSULE_SHA), "custody") == self.capsule,
+             "adoption_historical_result_replaced")
+        need(canonical(asdict(self.original_profile)) == canonical(_json_private(COMPLETED_PROFILE, COMPLETED_PROFILE_SHA)),
+             "adoption_original_profile_changed")
+        _completed_authorization_source()
+        _validate_current_catalogue(self.catalogue, self.baseline, _current_snapshot(), _volume_metadata())
+        identity = _identity_receipts(self.original_profile, self.catalogue["snapshot"])
+        plan = self.plans[-1]
+        _completed_graph(self.plans, self.views, self.catalogue["snapshot"]["chain"], self.capsule)
+        need(plan.application.identities == self.original_profile and plan.digest == self.capsule["restore_plan_digest"]
+            and self.plans[0].digest == self.capsule["final_plan_digest"], "adoption_plan_binding")
+        original = _CompletedRecords(plan.application.journal_location["path"], plan.application.custody(), self.catalogue["snapshot"])
+        raw = private(Path(plan.original_plan_path), plan.original_plan_file_sha256)
+        need(finalizer.restore.mixed.load(raw, plan.original_plan_file_sha256) == plan.application,
+             "adoption_original_application_plan")
+        scope = finalizer.restore.scope
+        need(original.read(scope.JOURNAL_BINDING) == plan.application.custody().journal_binding()
+                | {"plan_sha256": original.plan_hash}
+            and original.read(scope.JOURNAL_LOCATION) == plan.application.journal_location
+                | {"plan_sha256": original.plan_hash}, "adoption_original_application_binding")
+        for pin, stamp in zip(plan.application.services, plan.stages, strict=True):
+            need(pin.service == stamp.service and all(finalizer.rolling.sha(original.read("stage." + pin.service + suffix)) == expected
+                for suffix, expected in ((".started", stamp.started_sha256), (".ack", stamp.ack_sha256),
+                                        (".checked", stamp.checked_sha256))), "adoption_original_stage_changed")
+        need(not any(name.startswith(("promote.", "rollback.")) for name in original._files)
+            and original.read(finalizer.restore.scope.MIGRATION_FENCE) is None,
+            "adoption_original_foreign_intent")
+        _restore_receipts(plan, self.views[-1], self.capsule["restore_complete"])
+        need(self.views[0].read("complete") == self.capsule["complete"], "adoption_final_complete_changed")
+        for name in ("queue", "after", "delete"):
+            started, ack = finalizer.record(self.plans[0], self.views[0], name)
+            need(started is not None and ack is not None, "adoption_final_ack_missing")
+        _completed_health(self.plans, self.views, self.capsule)
+        publication = _safe_identity_data(self.original_profile)
+        publication.validate()
+        need(asdict(publication)["native_approval"] is False, "adoption_identity_scope")
+        _validate_current_catalogue(self.catalogue, self.baseline, _current_snapshot(), _volume_metadata())
+        return {"identity_receipt": identity, "complete": self.capsule["complete"],
+                "restore_complete": self.capsule["restore_complete"], "historical_volume_continuity_claimed": False,
+                "all_historical_file_bytes_unchanged_claimed": False, "native_approval": False,
+                "processing_authorized": False, "mutation_authorized": False}
+
+
+def _completed_graph(plans, views, chain, capsule):
+    """Preserve original parent links and their independently captured file pins."""
+    names = {"before_sha256": "before.checked.json", "route_ack_sha256": "route.ack.json",
+        "delete_ack_sha256": "delete.ack.json", "stage_intent_sha256": "stage.hirewiz-resume-coordinator.started.json",
+        "stage_ack_sha256": "stage.hirewiz-resume-coordinator.ack.json", "api_stage_sha256": "stage.ai-resume-parser.checked.json",
+        "api_route_sha256": "route.ai-resume-parser.checked.json", "rejected_intent_sha256": "stage.hirewiz-resume-coordinator.started.json",
+        "complete_sha256": "complete.json"}
+    for index, plan in enumerate(plans[:-1]):
+        parent, selected = plan.parent, chain[index + 1]
+        need(parent["plan"] == selected["path"] and parent["plan_sha256"] == selected["sha256"]
+            and parent["root"] == selected["root"] and parent["journal"] == str(views[index + 1].directory),
+            "adoption_parent_link_changed")
+        for key, name in names.items():
+            if key in parent:
+                private(Path(parent["journal"]) / name, parent[key])
+        for key in ("failure", "rejection"):
+            if key in parent:
+                private(Path(parent[key]), parent[key + "_sha256"])
+    need(plans[-2].parent == capsule["restore_parent"], "adoption_restore_parent_changed")
+    from infra.gcp import schema27_coordinator_health_finalizer as finalizer
+
+    final, history = plans[:2]
+    calls, invocations = [], []
+    for prefix, rows in (("tasks-rpc.", calls), ("invocation.", invocations)):
+        for index in range(100):
+            name = prefix + finalizer.old._suffix(index)
+            value = views[1].read(name)
+            if value is None:
+                need(not views[1].claimed(name), "adoption_uncertain_parent_counter")
+            else:
+                need(index == len(rows) and (prefix != "tasks-rpc." or value.get("response_bytes_reserved") == 8193),
+                     "adoption_parent_counter_gap")
+                rows.append(value)
+        for suffix in (".json", ".claim"):
+            need(len([name for name in views[1]._files if name.startswith(prefix) and name.endswith(suffix)]) == len(rows),
+                 "adoption_parent_extra_counter")
+    need(history.capture_transport_calls + len(calls) == final.previous_calls
+        and len(invocations) == final.previous_invocations and history.analysis == final.analysis,
+        "adoption_parent_counter_changed")
+    for name in ("after.started", "after.ack", "after.checked", "topology.started", "topology.checked", "complete"):
+        need(views[1].read(name) is None and not views[1].claimed(name), "adoption_parent_incomplete_changed")
+
+
+def _recorded_health(plan, completed, phase, ack, receipt, health_source):
+    """Original internal request-log predicates with an explicit read-only parent."""
+    import re
+    from datetime import UTC, datetime
+
+    from infra.gcp import schema27_internal_coordinator_completion as original
+
+    need(type(receipt) is dict and type(ack) is dict, "adoption_health_receipt_required")
+    entry = receipt["request_log"]
+    http = entry.get("httpRequest", {})
+    need(entry.get("resource") == {"type": "cloud_run_revision", "labels": {
+        "project_id": original.PROJECT, "location": original.rolling.release.REGION,
+        "service_name": original.COORDINATOR, "revision_name": completed.coordinator.revision}}
+        and set(entry) == {"timestamp", "insertId", "logName", "resource", "httpRequest"}
+        and set(http) <= {"status", "requestMethod", "requestUrl", "latency"}
+        and entry.get("logName") == "projects/" + original.PROJECT + "/logs/run.googleapis.com%2Frequests"
+        and type(entry.get("insertId")) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", entry["insertId"])
+        and http.get("status") == 200 and http.get("requestMethod") == "GET"
+        and http.get("requestUrl") == plan.url(phase), "adoption_http200_not_verified")
+    need(ack["name"] == plan.task(phase) and ack["dispatchDeadline"] == "15s", "adoption_health_ack_identity")
+    need(type(http.get("latency")) is str and re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,9})?s", http["latency"])
+        and float(http["latency"][:-1]) <= 270, "adoption_health_latency")
+    created = datetime.fromisoformat(ack["createTime"].replace("Z", "+00:00"))
+    stamp = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
+    observed = datetime.fromisoformat(receipt["observed_at"])
+    need(created.tzinfo is not None and stamp.tzinfo is not None and observed.tzinfo is not None
+        and created <= stamp <= observed <= datetime.now(UTC) and (observed - stamp).total_seconds() <= 600,
+        "adoption_health_time")
+    expected = {"kind": "native_internal_request_log_health_v1", "phase": phase, "task": plan.task(phase),
+        "task_create_ack_sha256": original.rolling.sha(ack), "request_log": entry,
+        "native_states": receipt["native_states"], "response_json_observed": False,
+        "scan_disabled_evidence": health_source, "observed_at": observed.isoformat(),
+        "single_observed_request": True, "rare_duplicate_delivery_impossible": False,
+        "plan_sha256": plan.digest}
+    need(receipt == expected, "adoption_recorded_health_changed")
+    return receipt
+
+
+def _completed_health(plans, views, capsule):
+    from infra.gcp import schema27_coordinator_health_finalizer as finalizer
+
+    final, history, completed, _, _ = plans
+    before = _recorded_health(history, completed, "before", views[1].read("before.ack"),
+                             views[1].read("before.checked"), history.health_source)
+    after = _recorded_health(final, completed, "after", views[0].read("after.ack"),
+                            views[0].read("after.checked"), history.health_source)
+    complete = capsule["complete"]
+    need(finalizer.rolling.sha(after) == complete["after_health_receipt_sha256"]
+        and after["native_states"] == complete["services"], "adoption_final_health_link")
+    before_states, after_states = before["native_states"], after["native_states"]
+    need(set(after_states) == {finalizer.API, finalizer.COORDINATOR}
+        and after_states[finalizer.API] == before_states[finalizer.API]
+        and after_states[finalizer.COORDINATOR]["generation"] == before_states[finalizer.COORDINATOR]["generation"] + 1
+        and finalizer.logical_traffic(after_states[finalizer.COORDINATOR]["traffic"])
+            == finalizer.logical_traffic(finalizer.original.traffic(completed, completed.coordinator, "route"))
+        and {key: value for key, value in before_states[finalizer.COORDINATOR].items() if key not in {"generation", "etag", "traffic"}}
+            == {key: value for key, value in after_states[finalizer.COORDINATOR].items() if key not in {"generation", "etag", "traffic"}},
+        "adoption_historical_route_snapshot_changed")
 
 
 def child(mode, stages):
