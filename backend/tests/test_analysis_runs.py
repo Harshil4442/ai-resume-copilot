@@ -1080,13 +1080,16 @@ def test_native_tailoring_repairs_an_unsafe_edit_and_commits_one_charge(monkeypa
         engine.dispose()
 
 
-def test_failed_tailoring_keeps_layout_diagnostics_and_cause_after_rollback(monkeypatch, caplog):
-    configure_native_docx_worker(monkeypatch)
+@pytest.mark.parametrize("identified", [True, False], ids=["known-unit", "document-wide"])
+def test_failed_tailoring_keeps_layout_diagnostics_and_cause_after_rollback(monkeypatch, caplog, identified):
+    from backend.app.services import docx_artifact
+
     engine, factory = _database()
     monkeypatch.setattr(tasks, "SessionLocal", factory)
     repair_notes = []
     unit_ids = []
     errors = []
+    layout_errors = []
     execute = tasks.execute_operation
 
     def invalid_tailor(**kwargs):
@@ -1097,6 +1100,18 @@ def test_failed_tailoring_keeps_layout_diagnostics_and_cause_after_rollback(monk
         unit_ids.append(response["source_edits"][0]["unit_id"])
         return response
 
+    def refuse_layout(source, edits):
+        # This rollback control owns the error boundary, not a native receipt.
+        # Genuine render failures can be paragraph-specific or document-wide.
+        known = {unit["unit_id"] for unit in extract_source_units(source, "docx")}
+        assert len(edits) == 1 and edits[0]["unit_id"] == unit_ids[-1]
+        assert unit_ids[-1] in known
+        error = ResumeLayoutError(
+            docx_artifact._LAYOUT_REFUSED, unit_id=unit_ids[-1] if identified else None
+        )
+        layout_errors.append(error)
+        raise error
+
     def capture_failure(db, run):
         try:
             return execute(db, run)
@@ -1105,6 +1120,7 @@ def test_failed_tailoring_keeps_layout_diagnostics_and_cause_after_rollback(monk
             raise
 
     monkeypatch.setattr(llm_client, "tailor_resume_from_evidence", invalid_tailor)
+    monkeypatch.setattr(docx_artifact, "prepare_artifact", refuse_layout)
     monkeypatch.setattr(tasks, "execute_operation", capture_failure)
     try:
         run_id = _create_tailoring_run(factory)
@@ -1114,9 +1130,17 @@ def test_failed_tailoring_keeps_layout_diagnostics_and_cause_after_rollback(monk
         assert len(errors) == 1
         cause = errors[0].__cause__
         assert isinstance(cause, ResumeLayoutError)
-        assert cause.unit_id == unit_ids[0]
+        assert len(layout_errors) == len(repair_notes) == 2
+        assert cause is layout_errors[-1]
+        assert unit_ids[0] == unit_ids[1]
+        expected_unit = unit_ids[0] if identified else None
+        assert all(error.unit_id == expected_unit for error in layout_errors)
+        assert cause.unit_id == expected_unit
         assert repair_notes[0] == ""
-        assert repair_notes[1].startswith(f"Source unit {unit_ids[0]}:")
+        if identified:
+            assert repair_notes[1].startswith(f"Source unit {unit_ids[0]}:")
+        else:
+            assert not repair_notes[1].startswith("Source unit ")
         diagnostic_messages = [
             record.getMessage() for record in caplog.records
             if record.name == "hirewiz.analysis.operations"
@@ -1125,12 +1149,103 @@ def test_failed_tailoring_keeps_layout_diagnostics_and_cause_after_rollback(monk
         assert all(f"run_id={run_id}" in message for message in diagnostic_messages)
         assert all("type=ResumeLayoutError" in message for message in diagnostic_messages)
         assert all("reason=docx_rendered_layout_refused" in message for message in diagnostic_messages)
-        assert all(f"unit_id={unit_ids[0]}" in message for message in diagnostic_messages)
+        assert all(f"unit_id={expected_unit or 'none'}" in message for message in diagnostic_messages)
         assert all("source_units=1 edits=1" in message for message in diagnostic_messages)
         assert SOURCE_EXPERIENCE not in caplog.text
         assert TAILORED_EXPERIENCE not in caplog.text
+        assert SOURCE_EXPERIENCE not in " ".join(repair_notes)
+        assert TAILORED_EXPERIENCE not in " ".join(repair_notes)
         with factory() as db:
             run = db.get(AnalysisRun, run_id)
+            assert run.status == "failed" and run.attempt_count == 1
+            assert run.usage_state == "released" and run.committed_units == 0
+            assert run.error_code == "TailoringOutputError"
+            assert run.error_message == "resume-tailoring-failure/v1:source_layout_changed"
+            assert run.result_payload is None
+            assert db.query(ResumeVersion).count() == 0
+            assert db.query(ModelCallEvent).count() == 0
+            assert db.get(User, 1).ai_credits == 50
+            events = db.query(UsageEvent).order_by(UsageEvent.created_at).all()
+            assert [event.event_type for event in events] == ["reserve", "release"]
+            assert [event.amount for event in events] == [-2, 2]
+    finally:
+        engine.dispose()
+
+
+def test_native_failed_tailoring_keeps_layout_diagnostics_and_cause_after_rollback(monkeypatch, caplog):
+    from backend.app.services import docx_artifact
+
+    native_calls = configure_native_docx_worker(monkeypatch)
+    engine, factory = _database()
+    monkeypatch.setattr(tasks, "SessionLocal", factory)
+    repair_notes, unit_ids, layout_errors, errors = [], [], [], []
+    prepare = docx_artifact.prepare_artifact
+    execute = tasks.execute_operation
+
+    def invalid_tailor(**kwargs):
+        repair_notes.append(kwargs["repair_note"])
+        response = _source_edit_response(
+            kwargs["source_units"], replacement=TAILORED_EXPERIENCE * 5
+        )
+        unit_ids.append(response["source_edits"][0]["unit_id"])
+        return response
+
+    def observe_layout(source, edits):
+        known = {unit["unit_id"] for unit in extract_source_units(source, "docx")}
+        assert len(edits) == 1 and edits[0]["unit_id"] == unit_ids[-1]
+        assert unit_ids[-1] in known
+        try:
+            return prepare(source, edits)
+        except ResumeLayoutError as error:
+            # Preserve actual native attribution, including document-wide None.
+            assert error.unit_id in {None, unit_ids[-1]}
+            layout_errors.append(error)
+            raise
+
+    def capture_failure(db, run):
+        try:
+            return execute(db, run)
+        except llm_client.TailoringOutputError as error:
+            errors.append(error)
+            raise
+
+    monkeypatch.setattr(llm_client, "tailor_resume_from_evidence", invalid_tailor)
+    monkeypatch.setattr(docx_artifact, "prepare_artifact", observe_layout)
+    monkeypatch.setattr(tasks, "execute_operation", capture_failure)
+    try:
+        run_id = _create_tailoring_run(factory)
+        with caplog.at_level(logging.WARNING, logger="hirewiz.analysis.operations"):
+            assert tasks.process_analysis_run(run_id) == "failed"
+            assert tasks.process_analysis_run(run_id) == "failed"
+        assert len(errors) == 1
+        assert len(layout_errors) == len(repair_notes) == len(native_calls) == 2
+        assert len(set(unit_ids)) == 1
+        cause = errors[0].__cause__
+        assert isinstance(cause, ResumeLayoutError) and cause is layout_errors[-1]
+        for call, error in zip(native_calls, layout_errors, strict=True):
+            assert call["exit_code"] == 1 and call["reason"] in docx_artifact.LAYOUT_REASONS
+            assert call["unit_id"] == error.unit_id
+            assert str(error) == docx_artifact._LAYOUT_REFUSED
+        assert repair_notes[0] == ""
+        for note, error in zip(repair_notes[1:], layout_errors[:-1], strict=True):
+            if error.unit_id is None:
+                assert not note.startswith("Source unit ")
+            else:
+                assert note.startswith(f"Source unit {error.unit_id}:")
+        diagnostics = [record.getMessage() for record in caplog.records
+                       if record.name == "hirewiz.analysis.operations"]
+        assert len(diagnostics) == len(layout_errors)
+        for message, error in zip(diagnostics, layout_errors, strict=True):
+            assert f"run_id={run_id}" in message and "type=ResumeLayoutError" in message
+            assert "reason=docx_rendered_layout_refused" in message
+            assert f"unit_id={error.unit_id or 'none'}" in message
+            assert "source_units=1 edits=1" in message
+        for private_text in (SOURCE_EXPERIENCE, TAILORED_EXPERIENCE):
+            assert private_text not in caplog.text
+            assert private_text not in " ".join(repair_notes)
+        with factory() as db:
+            run = db.get(AnalysisRun, run_id)
+            assert run.status == "failed" and run.attempt_count == 1
             assert run.usage_state == "released" and run.committed_units == 0
             assert run.error_code == "TailoringOutputError"
             assert run.error_message == "resume-tailoring-failure/v1:source_layout_changed"

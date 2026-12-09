@@ -32,7 +32,7 @@ RETAINED_COMMAND = ".venv/bin/python -I -B scripts/qualify_schema26_retained_v3.
 RETAINED_PROTOCOL_COMMAND = ".venv/bin/python -I -B scripts/qualify_schema26_retained_v3.py --phase protocol"
 DOCKERFILE_SHA256 = "e02fce326f540cb09b6e5e9390923605371da4f84b40ccbd21b999251a4b060f"
 CURRENT_FRONTEND_LOCK_PATH = "frontend/package-lock.json"
-CURRENT_FRONTEND_LOCK_SHA256 = "01bc5767f85835750be8342ca8d237063e88f95394981a82db305271863c3f24"
+CURRENT_FRONTEND_LOCK_SHA256 = "a7370cd16571232efd662856d86b0e40c70cb61121de046aa04425733baceb70"
 F07_FLAGS = ("NOTIFICATION_DIGESTS_ENABLED", "LIFECYCLE_EMAILS_ENABLED")
 PG_URL = "postgresql+psycopg://hirewiz:hirewiz@127.0.0.1:55433/hirewiz_admission_test"
 NATIVE_ENV = {"HIREWIZ_APP_COMPATIBILITY_REQUIRED": "true", "HIREWIZ_AUTHORITY_EMULATOR_REQUIRED": "true",
@@ -79,6 +79,7 @@ DIGEST_NAMESPACES = {"HEADS": "v3_digest_consent_heads", "HISTORY": "v3_digest_c
 OLD_COMMANDS = ("ScopedDenial", "ScopedPasswordReset", "ScopedBegin", "ScopedSubmitDeviceEnrollment", "ScopedSubmitBegin",
                 "ScopedPairedDeviceActivation", "ScopedPairedDeviceDenial", "ScopedPairedRevocation")
 F07_PATHS = (
+    "backend/tests/test_document_historical_custody.py",
     "backend/scripts/stage5_first_minute.py", "backend/tests/test_stage5_first_minute.py",
     "backend/tests/test_stage5_capacity.py",
     "backend/scripts/schema27_app_release_contract.py", "backend/scripts/notification_schema27_contract.py",
@@ -261,6 +262,21 @@ def runtime_contract(root):
          == [("purpose", "schema27_fresh_release_capture")], "neon_distinct_purpose")
 
 
+def patched_document_profile(root):
+    """Select only the separately pinned patched policy and exact source bytes."""
+    from infra.gcp import document_source_patched_engine as patched
+
+    path = root / patched.POLICY_PATH
+    if not path.exists() and not path.is_symlink():
+        return None
+    need(patched.KIND == "native_cloud_build_source_patched_engine_v1",
+         "patched_document_profile_kind")
+    # Presence is only a request to validate this profile. Changed policy,
+    # supplier/runtime bytes or a symlink refuse; they never fall back to V5.
+    patched.working_snapshot(root)
+    return patched
+
+
 def verify_ci(root):
     import yaml
 
@@ -275,10 +291,16 @@ def verify_ci(root):
     steps = jobs["backend"]["steps"]
     from infra.gcp import document_source_candidate_v5
 
-    if (root / document_source_candidate_v5.POLICY_PATH).is_file():
+    patched = patched_document_profile(root)
+    if patched is not None or (root / document_source_candidate_v5.POLICY_PATH).is_file():
         checks = [step for step in steps if step.get("name") == "Build and verify genuine native document engines"]
-        need(len(checks) == 1 and '--source-revision --source-v5 --output "$document_test_report_path"'
-             in checks[0].get("run", ""), "forward_document_ci_required")
+        command = checks[0].get("run", "") if len(checks) == 1 else ""
+        if patched is not None:
+            need('--source-revision --patched-engine --output "$document_test_report_path"' in command
+                 and "--source-v5" not in command, "patched_document_ci_required")
+        else:
+            need('--source-revision --source-v5 --output "$document_test_report_path"' in command
+                 and "--patched-engine" not in command, "forward_document_ci_required")
     for name, command in ((COMPATIBILITY_STEP, COMPATIBILITY_COMMAND), (PROTOCOL_STEP, PROTOCOL_COMMAND),
                           (RETAINED_STEP, RETAINED_COMMAND), (RETAINED_PROTOCOL_STEP, RETAINED_PROTOCOL_COMMAND)):
         need([s for s in steps if s.get("name") == name] == [{"name": name, "working-directory": "backend",
@@ -321,8 +343,9 @@ def preserved_sources(root):
     from infra.gcp import document_source_candidate_v5
 
     forward_policy = root / document_source_candidate_v5.POLICY_PATH
-    if forward_policy.exists() or forward_policy.is_symlink():
-        document = document_source_candidate_v5
+    patched = patched_document_profile(root)
+    if patched is not None or forward_policy.exists() or forward_policy.is_symlink():
+        document = patched if patched is not None else document_source_candidate_v5
         source = document.committed(root=root, clean=True)
         worker = source.sources
         helpers = v3.current_document_helpers(root)
