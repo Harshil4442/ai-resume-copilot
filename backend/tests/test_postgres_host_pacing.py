@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
+from queue import Empty
 from threading import Barrier
 from uuid import uuid4
 
@@ -105,47 +107,201 @@ def test_other_host_does_not_wait_for_held_host(gate):
     assert first.token != second.token
 
 
-def _process_worker(url, schema, output):
-    engine = create_engine(url, connect_args={'options': f'-csearch_path={schema}'})
+_PROCESS_STARTUP_SECONDS = 30
+_PROCESS_RESULT_SECONDS = 12
+_PROCESS_JOIN_SECONDS = 3
+_PROCESS_STAGES = frozenset({'startup', 'await_start', 'acquire', 'verify', 'request', 'release', 'cleanup'})
+
+
+def _process_worker(url, schema, output, start):
+    engine = None
+    stage = 'startup'
+    result = None
+    pid = os.getpid()
     try:
+        engine = create_engine(url, connect_args={
+            'options': f'-csearch_path={schema}', 'connect_timeout': 5})
         gate = pg.PostgresCoordinator(engine, lease_seconds=3, request_seconds=.1,
                                       close_seconds=.1, cooldown_seconds=1,
                                       recovery_seconds=3.2, wait_seconds=8)
+        # Import/connection startup is separate from the unchanged pacing budget.
+        # This read establishes the owned schema without initializing host state.
+        with engine.connect() as connection:
+            assert connection.execute(text('SELECT current_schema()')).scalar_one() == schema
+        output.put(('ready', pid))
+        stage = 'await_start'
+        if not start.wait(timeout=_PROCESS_STARTUP_SECONDS):
+            raise TimeoutError
+        stage = 'acquire'
+        acquire_started = time.monotonic()
         permit = gate.acquire(HOST, time.monotonic() + 8)
+        acquire_finished = time.monotonic()
+        stage = 'verify'
         gate.verify(permit)
+        stage = 'request'
         started = time.monotonic()
         time.sleep(.025)
         ended = time.monotonic()
+        stage = 'release'
         gate.release(permit)
-        output.put((started, ended))
+        result = ('result', pid, (started, ended, acquire_started, acquire_finished))
+    except BaseException as error:
+        result = ('error', pid, stage, type(error).__name__)
     finally:
-        engine.dispose()
+        if engine is not None:
+            try:
+                engine.dispose()
+            except BaseException as error:
+                result = ('error', pid, 'cleanup', type(error).__name__)
+    # Never send raw exception messages, URLs or a credential-bearing traceback.
+    try:
+        output.put(result)
+    except BaseException:
+        raise SystemExit(1) from None
+    if result[0] == 'error':
+        raise SystemExit(1)
 
 
-def test_actual_spawned_processes_share_production_one_second_cooldown(gate):
-    gate.release(acquire(gate))
-    with gate.engine.connect() as connection:
+def _process_messages(output, workers, kind, deadline):
+    expected = {worker.pid for worker in workers}
+    received = {}
+    while len(received) < len(expected):
+        remaining = deadline - time.monotonic()
+        state = [(worker.pid, worker.exitcode) for worker in workers]
+        assert remaining > 0, f'pacing_harness_{kind}_timeout children={state}'
+        try:
+            message = output.get(timeout=min(.25, remaining))
+        except Empty:
+            assert not any(code is not None and pid not in received for pid, code in state), (
+                f'pacing_harness_{kind}_child_exited children={state}')
+            continue
+        assert isinstance(message, tuple) and len(message) >= 2, 'pacing_harness_invalid_message'
+        tag, pid, *payload = message
+        assert pid in expected, 'pacing_harness_unknown_child'
+        if tag == 'error':
+            assert len(payload) == 2 and payload[0] in _PROCESS_STAGES
+            assert isinstance(payload[1], str) and payload[1].isidentifier() and len(payload[1]) <= 100
+            pytest.fail(f'pacing_harness_child_error pid={pid} stage={payload[0]} error_type={payload[1]}')
+        assert tag == kind and pid not in received, 'pacing_harness_unexpected_message'
+        assert len(payload) == (0 if kind == 'ready' else 1), 'pacing_harness_invalid_payload'
+        received[pid] = payload[0] if payload else None
+    return list(received.values())
+
+
+def _stop_process_workers(workers):
+    unreaped = []
+    for worker in workers:
+        if worker.pid is None:
+            continue
+        if worker.is_alive():
+            worker.terminate()
+            worker.join(timeout=_PROCESS_JOIN_SECONDS)
+        if worker.is_alive():
+            worker.kill()
+            worker.join(timeout=_PROCESS_JOIN_SECONDS)
+        if worker.is_alive():
+            unreaped.append(worker.pid)
+        else:
+            worker.join(timeout=_PROCESS_JOIN_SECONDS)
+            worker.close()
+    assert not unreaped, f'pacing_harness_cleanup_failed children={unreaped}'
+
+
+def test_actual_spawned_processes_share_production_one_second_cooldown(pg_engine):
+    # Let these actual worker coordinators initialize cold state. A separate
+    # compressed fixture permit does not establish their recovery/cooldown.
+    EmployerHostPacing.__table__.create(pg_engine)
+    with pg_engine.connect() as connection:
         schema = connection.execute(text('SELECT current_schema()')).scalar_one()
     context = multiprocessing.get_context('spawn')
     output = context.Queue()
+    start = context.Event()
     workers = [context.Process(target=_process_worker, args=(
-        gate.engine.url.render_as_string(hide_password=False), schema, output)) for _ in range(3)]
+        pg_engine.url.render_as_string(hide_password=False), schema, output, start)) for _ in range(3)]
     try:
+        startup_deadline = time.monotonic() + _PROCESS_STARTUP_SECONDS
         for worker in workers:
             worker.start()
-        intervals = sorted(output.get(timeout=12) for _ in workers)
+        _process_messages(output, workers, 'ready', startup_deadline)
+        result_deadline = time.monotonic() + _PROCESS_RESULT_SECONDS
+        start.set()
+        intervals = sorted(_process_messages(output, workers, 'result', result_deadline))
         for worker in workers:
-            worker.join(timeout=3)
+            worker.join(timeout=_PROCESS_JOIN_SECONDS)
             assert worker.exitcode == 0
+        assert intervals[0][3] - intervals[0][2] >= 3.2
         assert all(after[0] - before[1] >= 1
                    for before, after in zip(intervals, intervals[1:], strict=False))
     finally:
-        for worker in workers:
-            if worker.is_alive():
-                worker.terminate()
-                worker.join(timeout=3)
-        output.close()
-        output.join_thread()
+        try:
+            _stop_process_workers(workers)
+        finally:
+            output.cancel_join_thread()
+            output.close()
+
+
+def test_process_worker_reports_only_safe_startup_stage_and_class(monkeypatch):
+    private = 'private-database-url-must-not-be-reported'
+    disposed = []
+    messages = []
+
+    class Engine:
+        dialect = type('Dialect', (), {'name': 'postgresql'})()
+
+        def connect(self):
+            raise RuntimeError(private)
+
+        def dispose(self):
+            disposed.append(True)
+
+    class Output:
+        put = staticmethod(messages.append)
+
+    monkeypatch.setitem(globals(), 'create_engine', lambda *a, **k: Engine())
+    with pytest.raises(SystemExit) as error:
+        _process_worker('owned-synthetic-url', 'owned_schema', Output(), None)
+    assert error.value.code == 1 and disposed == [True]
+    assert messages == [('error', os.getpid(), 'startup', 'RuntimeError')]
+    assert private not in str(messages)
+
+
+@pytest.mark.parametrize('kind', ['ready', 'result'])
+def test_process_message_deadline_is_finite_without_reading_queue(kind):
+    class Worker:
+        pid, exitcode = 1, None
+
+    class Output:
+        def get(self, **kwargs):
+            pytest.fail('expired phase read the queue')
+
+    with pytest.raises(AssertionError, match=f'pacing_harness_{kind}_timeout'):
+        _process_messages(Output(), [Worker()], kind, time.monotonic() - 1)
+
+
+def test_process_cleanup_attempts_every_child_before_reporting_failure():
+    events = []
+
+    class Worker:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def is_alive(self):
+            return True
+
+        def terminate(self):
+            events.append((self.pid, 'terminate'))
+
+        def kill(self):
+            events.append((self.pid, 'kill'))
+
+        def join(self, timeout):
+            assert timeout == _PROCESS_JOIN_SECONDS
+            events.append((self.pid, 'join'))
+
+    with pytest.raises(AssertionError, match=r'pacing_harness_cleanup_failed children=\[1, 2\]'):
+        _stop_process_workers([Worker(1), Worker(2)])
+    assert events == [(pid, action) for pid in (1, 2)
+                      for action in ('terminate', 'join', 'kill', 'join')]
 
 
 @pytest.mark.parametrize('failure', ['deleted', 'server_changed', 'expired'])

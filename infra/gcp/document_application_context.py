@@ -171,10 +171,7 @@ def serving(clients, service, image, name, uid=None):
     return result
 
 
-def allocations(name, value):
-    """Resolve physical revisions without losing original LATEST/tag intent."""
-    physical = rolling.pinned_traffic(name, value)
-    intent = value.get("traffic")
+def _matched_allocations(name, intent, physical):
     need(type(intent) is list and len(intent) == len(physical), "traffic_shape_changed")
     result = []
     for row in intent:
@@ -190,6 +187,50 @@ def allocations(name, value):
         result.append({**item, "type": row["type"]})
     need(len({rolling.canonical(row) for row in result}) == len(physical), "traffic_shape_changed")
     return sorted(result, key=rolling.canonical)
+
+
+def _revision_traffic(name, rows):
+    """Compare the exact default and aliases independently of native row grouping."""
+    need(type(rows) is list and 1 <= len(rows) <= 20, "traffic_shape_changed")
+    result, defaults, aliases = [], [], {}
+    for row in rows:
+        need(type(row) is dict and set(row) <= {"type", "revision", "percent", "tag"}
+             and row.get("type") == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"
+             and type(row.get("revision")) is str,
+             "traffic_shape_changed")
+        revision = rolling.short_revision(row.get("revision", ""), name)
+        percent = row.get("percent", 0)
+        need(type(percent) is int and 0 <= percent <= 100
+             and (percent or "tag" in row), "traffic_shape_changed")
+        if percent:
+            defaults.append({"revision": revision, "percent": percent})
+        if "tag" in row:
+            tag = row["tag"]
+            need(type(tag) is str and re.fullmatch(r"[a-z][a-z0-9-]{0,62}", tag)
+                 and tag not in aliases, "traffic_shape_changed")
+            aliases[tag] = revision
+        result.append({**row, "revision": revision})
+    need(len(defaults) == 1 and defaults[0]["percent"] == 100, "traffic_shape_changed")
+    return result, {"default": defaults[0], "aliases": aliases}
+
+
+def allocations(name, value):
+    """Resolve physical revisions without losing original LATEST/tag intent."""
+    physical = rolling.pinned_traffic(name, value)
+    intent = value.get("traffic")
+    try:
+        return _matched_allocations(name, intent, physical)
+    except ApplicationDenied:
+        # Cloud Run can combine an untagged default and a zero-percent alias.
+        # Keep LATEST on the original strict path. This pure comparison mirrors
+        # the finalizer's default/alias semantics without importing its operator graph.
+        need(type(intent) is list and 1 <= len(intent) <= 20
+             and all(type(row) is dict and row.get("type")
+             == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION" for row in intent), "traffic_shape_changed")
+        resolved, desired = _revision_traffic(name, intent)
+        _, observed = _revision_traffic(name, physical)
+        need(desired == observed, "traffic_shape_changed")
+        return sorted(resolved, key=rolling.canonical)
 
 
 def phase_traffic(original, name, revision):
