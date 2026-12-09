@@ -192,12 +192,19 @@ def stage_body(plan, pin, current):
 
 class NativeBoundary(v1.NativeBoundary):
     """Compose real mixed principal, scanner, exact27 catalog and policy guards."""
-    def __init__(self, root, target_root, prior_root, profile):
-        super().__init__(root, target_root, prior_root, profile)
+    def __init__(self, root, target_root, prior_root, profile, *, completed_identity=None):
+        if completed_identity is None:
+            super().__init__(root, target_root, prior_root, profile)
+        else:
+            super().__init__(root, target_root, prior_root, profile, completed_identity=completed_identity)
         from infra.gcp import document_patched_engine_release as patched
 
-        self.observer = patched.MixedSourceBoundary(self.target_root, profile)
-        self.prior_observer = patched.MixedSourceBoundary(self.prior_root, profile)
+        if completed_identity is None:
+            self.observer = patched.MixedSourceBoundary(self.target_root, profile)
+            self.prior_observer = patched.MixedSourceBoundary(self.prior_root, profile)
+        else:
+            self.observer = patched.MixedSourceBoundary(self.target_root, profile, completed_identity=completed_identity)
+            self.prior_observer = patched.MixedSourceBoundary(self.prior_root, profile, completed_identity=completed_identity)
         self._verified_source_tuple = None
 
     def _local_sources(self, controller, stamp, target, prior):
@@ -265,15 +272,16 @@ class NativeBoundary(v1.NativeBoundary):
         plan.validate()
         scope.verify_journal(plan.custody(), self.journal)
         need(scope.journal_location(self.journal) == plan.journal_location, "journal_changed")
+        v1.bind_current_adoption(plan, self.journal, self)
         self._sources(plan)
-        plan.identities.verify_principals(lambda email: identities.read_identity(self.observer, email))
+        v1.execution_profile(self).verify_principals(lambda email: identities.read_identity(self.observer, email))
         app.successor.verify_historical_policy(self, plan.policies)
         self.observer.verify_policy_configuration(plan.target_policies())
         need(self._reachable(plan.services, plan.prior_source) == plan.reachable_revisions, "reachable_prior")
         need(self._resources(plan.workers_release) == plan.resources, "resources")
         from infra.gcp import schema27_mixed_document_proof
 
-        proof = schema27_mixed_document_proof.validate_receipt(plan.identities, self.observer.last_document_authorization)
+        proof = schema27_mixed_document_proof.validate_receipt(v1.execution_profile(self), self.observer.last_document_authorization)
         record = "mixed-documents." + rolling.sha(proof)[:40]
         if self.journal.read(record) is None:
             self.journal.record(record, proof)
@@ -298,7 +306,7 @@ class NativeBoundary(v1.NativeBoundary):
         need(scope._nonce(nonce) and type(controller_ci_run_id) is int and controller_ci_run_id > 0
              and type(workers_release) is str and re.fullmatch(r"[a-f0-9]{40}", workers_release), "capture_inputs")
         location = scope.journal_location(SimpleNamespace(directory=journal_directory))
-        self.identity_profile.verify_principals(lambda email: identities.read_identity(self.observer, email))
+        v1.execution_profile(self).verify_principals(lambda email: identities.read_identity(self.observer, email))
         for service in rolling.release.SERVICES:
             need(self.service(service)["template"].get("serviceAccount") == self.identity_profile.identity(service).email,
                  "service_identity")
@@ -384,6 +392,7 @@ def execute(mode, plan, boundary, journal):
     with scope.lifecycle_lock(journal):
         need(journal.read(scope.MIGRATION_FENCE) is None, "migration_started")
         boundary.journal = journal
+        v1.bind_current_adoption(plan, journal, boundary)
         _acknowledged(plan, journal)
         if pending := app.bridge._pending_acknowledged(plan, boundary, journal):
             return pending
@@ -418,6 +427,8 @@ def main():
     parser.add_argument("--identity-profile-sha256", required=True)
     parser.add_argument("--capture-config", type=Path)
     parser.add_argument("--capture-config-sha256")
+    parser.add_argument("--current-adoption-catalogue", type=Path)
+    parser.add_argument("--current-adoption-catalogue-sha256")
     args = parser.parse_args()
     boundary = None
     try:
@@ -426,14 +437,17 @@ def main():
         read = app.bridge.bridge.app26.initial._read_pinned
         profile = identities.Profile.from_dict(rolling.release._json(read(
             args.identity_profile, args.identity_profile_sha256)))
-        profile.verify_custody()
-        boundary = NativeBoundary(args.root, args.target_root, args.prior_root, profile)
+        completed = v1.selected_completed_identity(profile, args.current_adoption_catalogue,
+                                                   args.current_adoption_catalogue_sha256)
+        boundary = (NativeBoundary(args.root, args.target_root, args.prior_root, profile) if completed is None else
+                    NativeBoundary(args.root, args.target_root, args.prior_root, profile, completed_identity=completed))
         if args.mode == "capture":
             pins, options = app.bridge._capture_config(read(args.capture_config, args.capture_config_sha256))
             need(set(options) == {"controller_ci_run_id", "nonce", "workers_release",
                  "candidate_expense_secret", "candidate_model_policy_secret"}, "capture_options")
             plan = boundary.capture(*pins, **options, journal_directory=args.journal)
             boundary.journal = app.bridge._bind_new(plan, args.journal)
+            v1.bind_current_adoption(plan, boundary.journal, boundary, create=True)
             boundary.verify_global(plan)
             result = {"status": "mixed_policy_app_captured", "native_mutations": 0,
                       "plan_sha256": app.bridge._write_plan(args.plan, plan)}

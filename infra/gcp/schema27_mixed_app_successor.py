@@ -160,13 +160,94 @@ def stage_body(plan, pin, current):
 MixedSourceBoundary = identities.MixedSourceBoundary
 
 
+def execution_profile(owner):
+    """Separate immutable plan metadata from explicitly adopted read custody."""
+    from infra.gcp import schema27_historical_custody as custody
+
+    profile = owner.identity_profile
+    need(type(profile) is identities.Profile, "profile_kind")
+    completed = getattr(owner, "completed_identity", None)
+    if completed is None:
+        return profile
+    need(type(completed) is custody.CompletedIdentity
+         and rolling.canonical(asdict(completed.descriptor)) == rolling.canonical(asdict(profile)),
+         "completed_identity_descriptor_changed")
+    completed.verify_custody()
+    return completed
+
+
+def selected_completed_identity(profile, catalogue_path, catalogue_sha256):
+    """No fallback from a refused legacy journal, and no credential construction."""
+    from infra.gcp import schema27_historical_custody as custody
+
+    need(type(profile) is identities.Profile, "profile_kind")
+    need((catalogue_path is None) == (catalogue_sha256 is None), "paired_current_adoption_pin_required")
+    if catalogue_path is None:
+        profile.verify_custody()
+        return None
+    adopted = custody.CompletedAdoption(catalogue_path=catalogue_path, catalogue_sha256=catalogue_sha256)
+    completed = custody.CompletedIdentity(adopted)
+    execution_profile(type("SelectedIdentity", (), {
+        "identity_profile": profile, "completed_identity": completed})())
+    return completed
+
+
+ADOPTION_RECORD = "completed-receipt.adoption"
+
+
+def bind_current_adoption(plan, journal, boundary, *, create=False):
+    """Bind only a newly captured rollout; an old pending plan cannot opt in."""
+    from infra.gcp import schema27_historical_custody as custody
+
+    need(type(create) is bool, "adoption_binding_mode")
+    profile = execution_profile(boundary)
+    record = journal.read(ADOPTION_RECORD)
+    if type(profile) is identities.Profile:
+        need(record is None, "adoption_selection_missing")
+        return
+    need(type(profile) is custody.CompletedIdentity and plan.identities == profile.descriptor,
+         "completed_identity_descriptor_changed")
+    scope.verify_journal(plan.custody(), journal)
+    need(scope.journal_location(journal) == plan.journal_location, "app_original_journal_changed")
+    if create:
+        need(type(journal) is rolling.Journal and record is None, "adoption_new_journal_required")
+        with journal.locked():
+            need({item.name for item in journal.directory.iterdir()} == {
+                "owner.lock", scope.JOURNAL_BINDING + ".json", scope.JOURNAL_LOCATION + ".json"},
+                "adoption_new_journal_required")
+            journal.record(ADOPTION_RECORD, custody.completed_adoption_binding(profile, plan.identities))
+        record = journal.read(ADOPTION_RECORD)
+    custody.verify_completed_adoption_binding(record, profile, plan.identities, journal.plan_hash)
+
+
+class CompletedSourceBoundary(MixedSourceBoundary):
+    """The legacy source observer with an explicit read-only custody selection."""
+    def __init__(self, root, profile, *, completed_identity):
+        self.identity_profile, self.completed_identity = profile, completed_identity
+        execution_profile(self)
+        super().__init__(root, profile)
+
+    def verify_document_configuration(self, application):
+        from infra.gcp import schema27_mixed_document_proof as documents
+
+        self.last_document_authorization = documents.verify_document_profile(
+            self, application, execution_profile(self))
+        return self.last_document_authorization
+
+
 class NativeBoundary(app.NativeApp27Boundary):
-    def __init__(self, root, target_root, prior_root, profile):
+    def __init__(self, root, target_root, prior_root, profile, *, completed_identity=None):
         need(type(profile) is identities.Profile, "profile_kind")
+        self.identity_profile, self.completed_identity = profile, completed_identity
+        execution_profile(self)
         super().__init__(root, target_root, prior_root)
         self.identity_profile = profile
-        self.observer = MixedSourceBoundary(self.target_root, profile)
-        self.prior_observer = MixedSourceBoundary(self.prior_root, profile)
+        if completed_identity is None:
+            self.observer = MixedSourceBoundary(self.target_root, profile)
+            self.prior_observer = MixedSourceBoundary(self.prior_root, profile)
+        else:
+            self.observer = CompletedSourceBoundary(self.target_root, profile, completed_identity=completed_identity)
+            self.prior_observer = CompletedSourceBoundary(self.prior_root, profile, completed_identity=completed_identity)
 
     def _reachable(self, pins, prior_source):
         result = []
@@ -222,8 +303,9 @@ class NativeBoundary(app.NativeApp27Boundary):
         plan.validate()
         scope.verify_journal(plan.custody(), self.journal)
         need(scope.journal_location(self.journal) == plan.journal_location, "app_original_journal_changed")
+        bind_current_adoption(plan, self.journal, self)
         self._sources(plan)
-        plan.identities.verify_principals(lambda email: identities.read_identity(self.observer, email))
+        execution_profile(self).verify_principals(lambda email: identities.read_identity(self.observer, email))
         self.observer.verify_policy_configuration(plan.policies)
         need(self._reachable(plan.services, plan.prior_source) == plan.reachable_revisions, "app_reachable_prior")
         need(self._resources(plan.workers_release) == plan.resources, "app_resources")
@@ -231,7 +313,7 @@ class NativeBoundary(app.NativeApp27Boundary):
         # scoped binary evidence; do not discard it behind the legacy resource pin.
         from infra.gcp import schema27_mixed_document_proof
 
-        proof = schema27_mixed_document_proof.validate_receipt(plan.identities, self.observer.last_document_authorization)
+        proof = schema27_mixed_document_proof.validate_receipt(execution_profile(self), self.observer.last_document_authorization)
         record = "mixed-documents." + rolling.sha(proof)[:40]
         if self.journal.read(record) is None:
             self.journal.record(record, proof)
@@ -249,7 +331,7 @@ class NativeBoundary(app.NativeApp27Boundary):
         # Reuse the existing owned/private directory validation, then bind it in
         # the externally reviewed plan rather than an editable binding alone.
         location = scope.journal_location(type("Location", (), {"directory": directory})())
-        self.identity_profile.verify_principals(lambda email: identities.read_identity(self.observer, email))
+        execution_profile(self).verify_principals(lambda email: identities.read_identity(self.observer, email))
         for service in rolling.release.SERVICES:
             need(self.service(service)["template"].get("serviceAccount") == self.identity_profile.identity(service).email,
                  "app_service_identity")
@@ -291,6 +373,7 @@ def execute(mode, plan, boundary, journal):
     with scope.lifecycle_lock(journal):
         need(journal.read(scope.MIGRATION_FENCE) is None, "app_foreign_migration_fence")
         boundary.journal = journal
+        bind_current_adoption(plan, journal, boundary)
         if pending := app.bridge._pending_acknowledged(plan, boundary, journal):
             return pending
         boundary.verify_global(plan)
@@ -323,6 +406,8 @@ def main():
     parser.add_argument("--identity-profile-sha256", required=True)
     parser.add_argument("--capture-config", type=Path)
     parser.add_argument("--capture-config-sha256")
+    parser.add_argument("--current-adoption-catalogue", type=Path)
+    parser.add_argument("--current-adoption-catalogue-sha256")
     args = parser.parse_args()
     boundary = None
     try:
@@ -330,14 +415,17 @@ def main():
         read = app.bridge.bridge.app26.initial._read_pinned
         raw_profile = read(args.identity_profile, args.identity_profile_sha256)
         profile = identities.Profile.from_dict(rolling.release._json(raw_profile))
-        profile.verify_custody()
-        boundary = NativeBoundary(args.root, args.target_root, args.prior_root, profile)
+        completed = selected_completed_identity(profile, args.current_adoption_catalogue,
+                                                args.current_adoption_catalogue_sha256)
+        boundary = (NativeBoundary(args.root, args.target_root, args.prior_root, profile) if completed is None else
+                    NativeBoundary(args.root, args.target_root, args.prior_root, profile, completed_identity=completed))
         if args.mode == "capture":
             raw = read(args.capture_config, args.capture_config_sha256)
             pins, options = app.bridge._capture_config(raw)
             need(set(options) == {"controller_ci_run_id", "nonce", "workers_release"}, "app_only_options")
             plan = boundary.capture(*pins, **options, journal_directory=args.journal)
             boundary.journal = app.bridge._bind_new(plan, args.journal)
+            bind_current_adoption(plan, boundary.journal, boundary, create=True)
             boundary.verify_global(plan)
             result = {"status": "mixed_identity_app_captured", "native_mutations": 0,
                       "plan_sha256": app.bridge._write_plan(args.plan, plan)}

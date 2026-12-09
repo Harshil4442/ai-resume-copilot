@@ -167,11 +167,14 @@ def mutate_template(current: dict[str, Any], service: str, phase: str, nonce: st
         private = ((recovery.selected(recovery_context) or patched_context)
                    and recovery_context.identity_profile == identity_profile
                    and type(identity_profile) is forward.Profile)
-        need((type(identity_profile) is forward.PublishedProfile or private) and service in CALLERS,
+        from infra.gcp import schema27_historical_custody as custody
+
+        adopted = custody.completed_recovery_context(identity_profile, recovery_context)
+        need((type(identity_profile) is forward.PublishedProfile or private or adopted) and service in CALLERS,
              "document_transition_forward_identity_refused")
-        need(recovery_context is None or private, "document_transition_forward_identity_refused")
+        need(recovery_context is None or private or adopted, "document_transition_forward_identity_refused")
         identity_profile.verify_custody()
-        api = identity_profile.transition.new_api if private else identity_profile.api
+        api = identity_profile.identity(CALLERS[0]) if adopted else (identity_profile.transition.new_api if private else identity_profile.api)
         expected_account = api.email if service == CALLERS[0] else ACCOUNTS[service]
     else:
         need(recovery_context is None or patched_context and service == WORKER,

@@ -188,9 +188,16 @@ def load_internal_admission(*, plan_path, plan_sha256, journal_path):
         plan_sha256=plan_sha256, journal_path=journal_path)
 
 
+def load_completed_custody(*, catalogue_path, catalogue_sha256):
+    """Explicit read-only adoption; never a fallback from an old writer refusal."""
+    adopted = historical_custody.CompletedAdoption(catalogue_path=catalogue_path,
+                                                  catalogue_sha256=catalogue_sha256)
+    return historical_custody.CompletedIdentity(adopted), historical_custody.CompletedRestore(adopted)
+
+
 class ParentProbe(maintenance.Probe):
     def __init__(self, profile):
-        need(type(profile) is identities.Profile, "patched_engine_private_profile")
+        need(type(profile) in {identities.Profile, historical_custody.CompletedIdentity}, "patched_engine_private_profile")
         self.identity_profile = profile
 
     def Clients(self, *, read_only_release=False):
@@ -227,7 +234,9 @@ class Applications(predecessor.Applications):
     def __init__(self, root, clients, get_json, uids, profile, restored, *, controller_ci_run_id=None):
         need(controller_ci_run_id is None or type(controller_ci_run_id) is int and controller_ci_run_id > 0,
              "patched_engine_controller_ci_required")
-        need(type(profile) is identities.Profile and type(restored) is HistoricalRestore
+        need(((type(profile) is identities.Profile and type(restored) is HistoricalRestore)
+             or (type(profile) is historical_custody.CompletedIdentity
+                 and type(restored) is historical_custody.CompletedRestore and profile.adoption is restored.adoption))
              and restored.profile == profile, "patched_engine_owned_restore")
         profile.verify_custody()
         restored.verify_current()
@@ -252,7 +261,8 @@ class Applications(predecessor.Applications):
         """Explicit local execution trusts native exact-source CI, never CI env."""
         need(selected(self) and self.root == identities.ROOT
              and type(self.controller_ci_run_id) is int and self.controller_ci_run_id > 0
-             and type(self.restored) is HistoricalRestore and self.restored.profile == self.identity_profile,
+             and type(self.restored) in {HistoricalRestore, historical_custody.CompletedRestore}
+             and self.restored.profile == self.identity_profile,
              "patched_engine_local_controller_scope")
         self.identity_profile.verify_custody()
         self.restored.verify_custody()
@@ -386,7 +396,7 @@ def owner_context(directory, application_context):
     state = directory.lstat()
     closure = application_context.restored.closed
     closure.verify_custody()
-    journal = (closure.journal_path if type(closure) is historical_custody.ClosedFinalAdmission
+    journal = (closure.journal_path if type(closure) in {historical_custody.ClosedFinalAdmission, historical_custody.CompletedAdmission}
                else closure.journal.directory)
     return {"output_root": str(directory), "output_device": state.st_dev, "output_inode": state.st_ino,
         "controller_root": str(identities.ROOT),
@@ -451,10 +461,10 @@ def load_staged_build(directory, application_context):
 
 def finalize_build(directory, *, application_context):
     """Fill local records from the exact acknowledged Build; no native writes."""
-    from scripts import document_refresh as refresh
-
     from infra.gcp import document_cloud_build_qa as qa
     from infra.gcp.document_refresh_auth import ReleaseReadOnlyHttp
+
+    from scripts import document_refresh as refresh
 
     need(selected(application_context) and application_context.stage_directory == directory
          and not (directory / "native-proof").exists() and not (directory / "transition").exists(),
@@ -621,9 +631,30 @@ def main():
     parser.add_argument("--operator-review-file-sha256")
     parser.add_argument("--controller-ci-run-id", type=int,
         help="Explicit local maintenance: verify this controller's exact clean source through native five-job CI.")
+    parser.add_argument("--current-adoption-catalogue", type=Path,
+        help="Explicit private current catalogue for read-only completed-receipt adoption; no mutation authority.")
+    parser.add_argument("--current-adoption-catalogue-sha256")
     parser.add_argument("--finalize-build", action="store_true", help="Read-only native continuation of this output root; never submit another Build.")
     args = parser.parse_args()
     try:
+        need((args.current_adoption_catalogue is None) == (args.current_adoption_catalogue_sha256 is None),
+             "paired_current_adoption_pin_required")
+        if args.current_adoption_catalogue is not None:
+            need((args.identity_profile, args.identity_profile_sha256, args.restore_plan, args.restore_plan_sha256,
+                  args.restore_journal, args.admission_closure_plan, args.admission_closure_plan_sha256,
+                  args.admission_closure_journal, args.admission_closure_internal, args.admission_closure_completed)
+                == (historical_custody.COMPLETED_PROFILE, historical_custody.COMPLETED_PROFILE_SHA,
+                    historical_custody.RESTORE_PLAN, historical_custody.RESTORE_SHA256,
+                    historical_custody.RESTORE_PLAN.parent / "journal", historical_custody.PLAN,
+                    historical_custody.PLAN_SHA256, historical_custody.JOURNAL, True, False),
+                "completed_adoption_selection")
+            profile, restored = load_completed_custody(catalogue_path=args.current_adoption_catalogue,
+                catalogue_sha256=args.current_adoption_catalogue_sha256)
+            result = run(args.output_directory, args.prior_history_directory, args.consumed_history_bundle, profile, restored,
+                stage=args.stage, operator_review=args.operator_review_file, operator_review_sha256=args.operator_review_file_sha256,
+                finalize=args.finalize_build, controller_ci_run_id=args.controller_ci_run_id)
+            print(json.dumps(result, sort_keys=True))
+            return 0
         read = identities.app.bridge.bridge.app26.initial._read_pinned
         profile = identities.Profile.from_dict(rolling.release._json(read(
             args.identity_profile, args.identity_profile_sha256)))

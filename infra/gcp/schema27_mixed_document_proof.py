@@ -34,8 +34,15 @@ class MetadataHttpError(Exception):
         self.status_code, self.content = status, content
 
 
+def supported_profile(profile):
+    from infra.gcp import schema27_historical_custody as custody
+
+    return type(profile) in {identities.Profile, identities.PublishedProfile, identities.StagedProfile,
+                            custody.CompletedIdentity}
+
+
 def validate_receipt(profile, value):
-    need(type(profile) in {identities.Profile, identities.PublishedProfile, identities.StagedProfile} and type(value) is dict and set(value) == {
+    need(supported_profile(profile) and type(value) is dict and set(value) == {
         "kind", "identity_profile_sha256", "actual_policies", "actual_policy_sha256", "actual_etags",
         "caller_authorization_verified", "binary_corpus_component", "legacy_policy_components_sha256", "native_approval",
     } and value["kind"] == KIND and value["identity_profile_sha256"] == profile.digest
@@ -62,7 +69,7 @@ def validate_receipt(profile, value):
 class Clients(prior.Clients):
     def __init__(self, profile, *, read_only_release=False, read_budget=None):
         origin()
-        need(type(profile) in {identities.Profile, identities.PublishedProfile, identities.StagedProfile}, "profile_kind")
+        need(supported_profile(profile), "profile_kind")
         super().__init__(read_only_release=read_only_release)
         self.identity_profile = profile
         self.authorization = None
@@ -194,7 +201,7 @@ class SourceProbe(scanner.SourceProbe):
     def __init__(self, build, profile, *, read_budget=None, **kwargs):
         origin()
         super().__init__(build, **kwargs)
-        need(type(profile) in {identities.Profile, identities.PublishedProfile, identities.StagedProfile} and self._v5, "forward_v5_profile_required")
+        need(supported_profile(profile) and self._v5, "forward_v5_profile_required")
         self.identity_profile = profile
         self.read_budget = read_budget
 
