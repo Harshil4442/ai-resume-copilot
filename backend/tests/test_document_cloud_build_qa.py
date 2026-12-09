@@ -1,9 +1,12 @@
 """Native Build proof-boundary tests over owned source and read-only ports."""
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import json
+import shlex
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -93,12 +96,152 @@ def test_same_build_checker_archive_contains_only_explicit_public_helpers(patche
         source_commit=current.commit, source_patched_engine=True)
     assert request["timeout"] == "900s" and len(request["steps"]) == 2
     assert request["options"]["enableStructuredLogging"] is True
+    assert request["options"]["workerRelease"] == qa.WORKER_RELEASE == "2026.09"
     assert request["steps"][0]["entrypoint"] == request["steps"][1]["entrypoint"] == "/bin/bash"
     assert request["steps"][0]["args"][:3] == [qa.DRIVER, "build", "build"]
     assert request["steps"][1]["args"][:2] == [qa.DRIVER, "qa"]
     driver = (root / qa.DRIVER).read_text()
     assert driver.index("run_controller check") < driver.index('/usr/bin/docker push "$tag"')
     assert "--network=none" in driver and "CgroupVersion" in driver and "run_controller emit" in driver
+
+
+def patched_build_value(current):
+    from scripts import document_refresh as refresh
+
+    nonce = "a" * 32
+    storage = {"bucket": refresh.PROJECT + "_cloudbuild", "object": refresh.FULL_SOURCE_PREFIX + nonce + "/source.tar.gz",
+               "generation": "1234"}
+    request = refresh.full_source_build_request(nonce, storage, source_revision=True,
+        source_commit=current.commit, source_patched_engine=True)
+    value = request | {"id": "01234567-0123-0123-0123-012345678901", "projectId": refresh.PROJECT,
+        "name": f"projects/{refresh.PROJECT}/locations/{refresh.REGION}/builds/01234567-0123-0123-0123-012345678901",
+        "status": "SUCCESS", "sourceProvenance": {"resolvedStorageSource": storage},
+        "results": {"images": [{"name": request["images"][0], "digest": "sha256:" + "1" * 64}]}}
+    return request, value
+
+
+@pytest.mark.parametrize("release", ["2026.09", "missing", None, "legacy", "regular", "2026.08", 202609, True])
+def test_patched_build_requires_exact_selected_worker_release(patched_source, release):
+    from scripts import document_refresh as refresh
+
+    root, current = patched_source
+    request, value = patched_build_value(current)
+    assert request["options"] == {"logging": "CLOUD_LOGGING_ONLY", "enableStructuredLogging": True,
+                                  "workerRelease": "2026.09"}
+    assert request["timeout"] == "900s"
+    if release == "missing":
+        value["options"].pop("workerRelease")
+    else:
+        value["options"]["workerRelease"] = release
+    def consume():
+        return refresh.build_contract(value, "a" * 32, hashlib.sha256((root / current.dockerfile).read_bytes()).hexdigest(),
+            full_source=True, source_revision=True, source_commit=current.commit, source_patched_engine=True)
+    if release == "2026.09":
+        assert consume()["source_commit"] == current.commit
+    else:
+        with pytest.raises(refresh.RefreshDenied, match="execution_inputs_changed"):
+            consume()
+
+
+def test_exact_pre_pin_helper_preserves_original_request_and_legacy_metadata(patched_source):
+    from fixtures.retained_native_source import local_git
+    from infra.gcp import document_source_patched_engine as engine
+
+    from scripts import document_refresh as refresh
+
+    root, _ = patched_source
+    release = "29268f2e4de3d9c4ef08723a6dd12035a121c358"
+    old_helper = engine.git(engine.ROOT, "show", release + ":" + qa.PATH)
+    assert hashlib.sha256(old_helper).hexdigest() == "23b0adc9e3148a9837ce46ab44e5aa8b7d7a8c8d920521d95a2878a21be3158d"
+    (root / qa.PATH).write_bytes(old_helper)
+    local_git(root, "add", qa.PATH)
+    local_git(root, "-c", "user.name=Owned fixture", "-c", "user.email=fixture@example.invalid", "-c",
+              "commit.gpgsign=false", "commit", "-qm", "Select exact historical pre-pin helper")
+    current = engine.committed(root=root, clean=True)
+    request, value = patched_build_value(current)
+    old_script = ast.parse(engine.git(engine.ROOT, "show", release + ":backend/scripts/document_refresh.py"))
+    original = next(node for node in old_script.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "full_source_build_request")
+    namespace = dict(refresh.__dict__)
+    exec(compile(ast.Module(body=[original], type_ignores=[]), "<retained-publisher>", "exec"), namespace)
+    retained = namespace["full_source_build_request"]("a" * 32, request["source"]["storageSource"],
+        source_revision=True, source_commit=current.commit, source_patched_engine=True)
+    assert request == retained and "workerRelease" not in request["options"]
+    value["options"]["workerRelease"] = "legacy"  # Native default readback was absent from the old request.
+    accepted = refresh.build_contract(value, "a" * 32, hashlib.sha256((root / current.dockerfile).read_bytes()).hexdigest(),
+        full_source=True, source_revision=True, source_commit=current.commit, source_patched_engine=True)
+    assert accepted["source_commit"] == current.commit
+
+
+@pytest.mark.parametrize("fault", ["future", "dynamic", "duplicate", "unknown_unmarked"])
+def test_unknown_selected_worker_release_contract_refuses(patched_source, fault):
+    from fixtures.retained_native_source import local_git
+    from infra.gcp import document_source_patched_engine as engine
+
+    root, _ = patched_source
+    path = root / qa.PATH
+    marker = 'WORKER_RELEASE = "2026.09"\n'
+    raw = path.read_text()
+    replacement = {"future": 'WORKER_RELEASE = "2027.01"\n', "dynamic": 'WORKER_RELEASE = str("2026.09")\n',
+                   "duplicate": marker + marker, "unknown_unmarked": "# unknown unmarked helper\n"}[fault]
+    assert raw.count(marker) == 1
+    path.write_text(raw.replace(marker, replacement, 1))
+    local_git(root, "add", qa.PATH)
+    local_git(root, "-c", "user.name=Owned fixture", "-c", "user.email=fixture@example.invalid", "-c",
+              "commit.gpgsign=false", "commit", "-qm", "Owned invalid worker-release marker")
+    current = engine.committed(root=root, clean=True)
+    from scripts import document_refresh as refresh
+    with pytest.raises(refresh.RefreshDenied, match="worker_release_unverified"):
+        patched_build_value(current)
+
+
+@pytest.mark.parametrize("fault,facts,expected", [
+    ("valid", "amd64 linux 2", None), ("valid", "x86_64 linux 2", None),
+    ("arguments", "amd64 linux 2", "arguments"), ("build_arguments", "amd64 linux 2", "build_arguments"),
+    ("hostname", "amd64 linux 2", "hostname"), ("self_inspect", "amd64 linux 2", "self_inspect"),
+    ("builder_inspect", "amd64 linux 2", "builder_inspect"), ("self_builder", "amd64 linux 2", "self_builder"),
+    ("docker_info", "amd64 linux 2", "docker_info"), ("valid", "arm64 linux 2", "architecture"),
+    ("valid", "amd64 windows 2", "operating_system"), ("valid", "amd64 linux 1", "cgroup"),
+    ("valid", "amd64 linux 02", "cgroup"), ("valid", "amd64  linux 2", "runtime_shape"),
+    ("valid", "amd64 linux 2\nprivate-value", "runtime_shape"),
+])
+def test_actual_shell_preflight_reports_only_fixed_codes_with_owned_docker_ports(tmp_path, fault, facts, expected):
+    secret = "private-value-must-not-be-logged"
+    fake = tmp_path / "owned-docker"
+    fake.write_text('''#!/bin/bash
+set -eu
+printf '%s\\n' "$1" >> "$OWNED_LOG"
+case "$1" in
+  inspect) op=self_inspect;;
+  image) op=builder_inspect;;
+  info) op=docker_info;;
+  build) printf 'owned_fake_build_reached\\n'; exit 0;;
+  *) exit 90;;
+esac
+if [[ "$OWNED_FAULT" == "$op" ]]; then printf '%s\\n' "$OWNED_SECRET" >&2; exit 9; fi
+if [[ "$op" == docker_info ]]; then printf '%s\\n' "$OWNED_FACTS";
+elif [[ "$OWNED_FAULT" == self_builder && "$op" == self_inspect ]]; then printf 'sha256:different\\n';
+else printf 'sha256:owned-builder\\n'; fi
+''')
+    fake.chmod(0o700)
+    driver = tmp_path / "driver.sh"
+    # Only the absolute Docker tool port changes in this owned copy. Every real
+    # shell guard and build-mode branch executes, with no host Docker access.
+    driver.write_text((qa.ROOT / qa.DRIVER).read_text().replace("/usr/bin/docker", shlex.quote(str(fake))))
+    log = tmp_path / "calls"
+    argv = ["build"] if fault == "arguments" else ["build", "push" if fault == "build_arguments" else "build"]
+    result = subprocess.run(["/bin/bash", str(driver), *argv], capture_output=True, text=True, timeout=5,
+        env={"PATH": "/usr/bin:/bin", "HOSTNAME": secret if fault == "hostname" else "a" * 12,
+             "OWNED_LOG": str(log), "OWNED_FAULT": fault, "OWNED_FACTS": facts, "OWNED_SECRET": secret})
+    calls = log.read_text().splitlines() if log.exists() else []
+    assert secret not in result.stdout + result.stderr and "private-value" not in result.stdout + result.stderr
+    if expected:
+        assert result.returncode == 1 and result.stdout == ""
+        assert result.stderr == "document_cloud_build_preflight_" + expected + "\n"
+        assert "build" not in calls
+    else:
+        assert result.returncode == 0 and result.stderr == "" and result.stdout == "owned_fake_build_reached\n"
+        assert calls == ["inspect", "image", "info", "build"]
 
 
 def test_shared_scratch_requires_real_restricted_child_roundtrip(tmp_path, monkeypatch):

@@ -784,6 +784,26 @@ def archive_full_source(raw: bytes, *, source_revision: bool = False, source_com
 
 
 
+def patched_build_worker_release(commit: str) -> str | None:
+    """Keep original request hashes for the exact pre-pin public QA helper."""
+    from infra.gcp import document_cloud_build_qa as qa
+
+    raw = source_profile(source_patched_engine=True).git(ROOT, "show", commit + ":" + qa.PATH)
+    parsed = ast.parse(raw)
+    writes = [node for node in ast.walk(parsed) if isinstance(node, ast.Name)
+              and node.id == "WORKER_RELEASE" and isinstance(node.ctx, ast.Store)]
+    if not writes:
+        need(hashlib.sha256(raw).hexdigest() == "23b0adc9e3148a9837ce46ab44e5aa8b7d7a8c8d920521d95a2878a21be3158d",
+             "document_refresh_build_worker_release_unverified")
+        return None
+    assignments = [node for node in parsed.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+                   and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "WORKER_RELEASE"]
+    need(len(writes) == len(assignments) == 1 and isinstance(assignments[0].value, ast.Constant)
+         and type(assignments[0].value.value) is str and assignments[0].value.value == "2026.09",
+         "document_refresh_build_worker_release_unverified")
+    return "2026.09"
+
+
 def full_source_build_request(nonce: str, source: dict[str, str], *, historical_profile: bool = False,
                               source_revision: bool = False, source_commit: str | None = None, frozen_v3: bool = False, legacy_source: bool = False, source_v5: bool = False, source_patched_engine: bool = False) -> dict[str, Any]:
     need(type(nonce) is str and re.fullmatch(r"[a-f0-9]{32}", nonce),
@@ -833,6 +853,9 @@ def full_source_build_request(nonce: str, source: dict[str, str], *, historical_
         second = {"name": DOCKER_BUILDER, "entrypoint": "/bin/bash", "args": [qa.DRIVER, "qa", tag,
             nonce, current.commit, current.qualification_sha256]}
         body["options"]["enableStructuredLogging"] = True
+        release = patched_build_worker_release(current.commit)
+        if release is not None:
+            body["options"]["workerRelease"] = release
     body.update(steps=[first, second], images=[tag])
     return body
 
@@ -903,9 +926,12 @@ def build_contract(value: Any, nonce: str, recipe_sha: str, *, historical_v1: bo
         expected = [row["args"] for row in wanted["steps"]]
         need(value.get("tags") == wanted["tags"], "document_refresh_native_build_steps_changed")
     steps = value.get("steps")
+    expected_worker_release = None
     if source_patched_engine:
-        expected_steps = full_source_build_request(nonce, {}, source_revision=True, source_commit=source_commit,
-            source_patched_engine=True)["steps"]
+        expected_request = full_source_build_request(nonce, {}, source_revision=True, source_commit=source_commit,
+            source_patched_engine=True)
+        expected_steps = expected_request["steps"]
+        expected_worker_release = expected_request["options"].get("workerRelease")
         need(type(steps) is list and len(steps) == 2 and all(type(row) is dict
             and {key: item for key, item in row.items() if key not in {"status", "timing", "pullTiming", "exitCode"}} == wanted
             and row.get("status", "SUCCESS") == "SUCCESS" and row.get("exitCode", 0) == 0
@@ -918,7 +944,8 @@ def build_contract(value: Any, nonce: str, recipe_sha: str, *, historical_v1: bo
             and not row.get("automapSubstitutions") and not row.get("allowFailure") and not row.get("allowExitCodes")
             for row, args in zip(steps, expected, strict=True)), "document_refresh_native_build_steps_changed")
     options = value.get("options", {})
-    need(type(options) is dict and (not source_patched_engine or options.get("enableStructuredLogging") is True),
+    need(type(options) is dict and (not source_patched_engine or options.get("enableStructuredLogging") is True)
+         and (expected_worker_release is None or options.get("workerRelease") == expected_worker_release),
          "document_refresh_native_build_execution_inputs_changed")
     need(type(options) is dict and options.get("logging") == "CLOUD_LOGGING_ONLY"
          and value.get("timeout") == "900s"

@@ -1,15 +1,22 @@
 #!/bin/bash
 # Trusted public-source Build controller. The final candidate image is unchanged.
 set -euo pipefail
-[[ "$#" -ge 2 ]]
+preflight_refused() { printf 'document_cloud_build_preflight_%s\n' "$1" >&2; exit 1; }
+[[ "$#" -ge 2 ]] || preflight_refused arguments
 mode="$1"; shift
-[[ "${HOSTNAME:-}" =~ ^[a-f0-9]{12,64}$ ]]
+[[ "${HOSTNAME:-}" =~ ^[a-f0-9]{12,64}$ ]] || preflight_refused hostname
 builder='gcr.io/cloud-builders/docker@sha256:40c2fb4fcd0ad51376eef166c2e7b2b40a3508d5776e2bf33db3783ab39d0f2e'
-[[ "$(/usr/bin/docker inspect --format '{{.Image}}' "$HOSTNAME")" == "$(/usr/bin/docker image inspect --format '{{.Id}}' "$builder")" ]]
-native="$(/usr/bin/docker info --format '{{.Architecture}} {{.OSType}} {{.CgroupVersion}}')"
-[[ "$native" == 'x86_64 linux 2' || "$native" == 'amd64 linux 2' ]]
+self_image="$(/usr/bin/docker inspect --format '{{.Image}}' "$HOSTNAME" 2>/dev/null)" || preflight_refused self_inspect
+builder_image="$(/usr/bin/docker image inspect --format '{{.Id}}' "$builder" 2>/dev/null)" || preflight_refused builder_inspect
+[[ "$self_image" == "$builder_image" ]] || preflight_refused self_builder
+native="$(/usr/bin/docker info --format '{{.Architecture}} {{.OSType}} {{.CgroupVersion}}' 2>/dev/null)" || preflight_refused docker_info
+[[ "$native" =~ ^([a-zA-Z0-9_]{1,16})\ ([a-z]{1,16})\ ([0-9]{1,2})$ ]] || preflight_refused runtime_shape
+architecture="${BASH_REMATCH[1]}"; operating_system="${BASH_REMATCH[2]}"; cgroup="${BASH_REMATCH[3]}"
+[[ "$architecture" == x86_64 || "$architecture" == amd64 ]] || preflight_refused architecture
+[[ "$operating_system" == linux ]] || preflight_refused operating_system
+[[ "$cgroup" == 2 ]] || preflight_refused cgroup
 if [[ "$mode" == build ]]; then
-  [[ "$1" == build ]]
+  [[ "$1" == build ]] || preflight_refused build_arguments
   exec /usr/bin/docker "$@"
 fi
 [[ "$mode" == qa && "$#" -eq 4 ]]

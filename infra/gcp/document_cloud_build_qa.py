@@ -21,6 +21,7 @@ EVENT = "hirewiz_document_patched_build_qa_v1"
 MAX_PROOF = 196608
 PATH = "infra/gcp/document_cloud_build_qa.py"
 DRIVER = "infra/document-processing/cloud-build-qa.sh"
+WORKER_RELEASE = "2026.09"
 CHECKER = "backend/scripts/document_test_image.py"
 FILES = (PATH, DRIVER, CHECKER, "infra/gcp/document_candidate.py", "infra/gcp/document_source_candidate.py",
     "infra/gcp/document_source_candidate_v5.py", "infra/gcp/document_source_patched_engine.py",
