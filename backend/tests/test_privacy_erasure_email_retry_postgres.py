@@ -39,8 +39,11 @@ def test_exact_erasure_email_retry_preserves_delayed_and_unknown_delivery(owned_
         item = db.get(NotificationOutbox, identity)
         assert item.status == mail.UNKNOWN and item.claimed_at is None and item.attempt_count == 2
 
-def test_erasure_retry_recovers_lost_queue_ack_and_delivers_before_original_expiry(owned_erasure, monkeypatch):
+def test_erasure_precommit_wake_delivers_retry_before_original_expiry(owned_erasure, monkeypatch):
+    from backend.tests.security_wake_funding_fixture import configure_wake_funding
+
     from app.domains.candidate_accounts import email_erasure
+    from app.domains.notifications import mail_budget, wake_budget
     from app.domains.notifications.mail_budget import MailBudgetError
     from app.models import PasswordResetToken
 
@@ -51,26 +54,16 @@ def test_erasure_retry_recovers_lost_queue_ack_and_delivers_before_original_expi
         previous = db.query(NotificationOutbox).filter_by(notification_type=mail.TYPE).one()
         assert email_erasure.valid_token(db.get(PasswordResetToken, previous.payload["proof_id"]), token)
         db.rollback()
-
         clock = [datetime.now(UTC) + timedelta(seconds=61)]
-        identity = email_erasure.request_erasure(db, "synthetic-erasure@example.invalid",
-                                                 now=clock[0], read_native=lambda *_: "b" * 64)
-        item = db.get(NotificationOutbox, identity)
-        proof = db.get(PasswordResetToken, item.payload["proof_id"])
-        token = mail.message(item)[1].split("#token=", 1)[1].split("\n", 1)[0]
-        expiry = datetime.fromtimestamp(item.payload["expires_at_ms"] / 1000, UTC)
-        assert item.available_at.utcoffset() == timedelta(hours=5, minutes=30)
-        assert proof.expires_at == (clock[0] + timedelta(minutes=10)).replace(tzinfo=None)
-        assert email_erasure.valid_token(proof, token)
-        db.rollback()
-        scheduled = []
-        attempts = []
+        configure_wake_funding(monkeypatch, clock[0])
+        scheduled, attempts = [], []
+        parent = "projects/synthetic-project/locations/us-central1/queues/hirewiz-security-mail-wake"
 
-        def confirm(parent, origin, notification_id, due, deadline):
+        def confirm(_parent, _origin, notification_id, due, deadline):
             assert not db.in_transaction()
-            assert notification_id == identity and deadline == expiry
+            assert notification_id.startswith("ntf_") and deadline == clock[0] + timedelta(minutes=10)
             scheduled.append(due)
-            return len(scheduled) == 2
+            return True
 
         def send(outgoing):
             assert not db.in_transaction()
@@ -79,20 +72,30 @@ def test_erasure_retry_recovers_lost_queue_ack_and_delivers_before_original_expi
                 raise MailBudgetError("known_retryable")
 
         monkeypatch.setenv("SECURITY_MAIL_TASK_WAKE_ENABLED", "true")
-        monkeypatch.setattr(wake, "_target", lambda: ("synthetic-queue", "https://worker.example.invalid"))
+        monkeypatch.setattr(wake, "_target", lambda: (parent, "https://worker.example.invalid"))
         monkeypatch.setattr(wake, "_confirm", confirm)
-        monkeypatch.setattr(wake, "utcnow", lambda: clock[0])
-        monkeypatch.setattr(mail, "utcnow", lambda: clock[0])
-        monkeypatch.setattr(notifications, "utcnow", lambda: clock[0])
+        for module in (wake, wake_budget, mail, mail_budget, notifications):
+            monkeypatch.setattr(module, "utcnow", lambda: clock[0])
         monkeypatch.setattr(notifications, "_send", send)
-
+        identity = email_erasure.request_erasure(db, "synthetic-erasure@example.invalid",
+                                                 now=clock[0], read_native=lambda *_: "b" * 64)
+        item = db.get(NotificationOutbox, identity)
+        proof = db.get(PasswordResetToken, item.payload["proof_id"])
+        token = mail.message(item)[1].split("#token=", 1)[1].split("\n", 1)[0]
+        expiry_ms = item.payload["expires_at_ms"]
+        expiry = datetime.fromtimestamp(expiry_ms / 1000, UTC)
+        assert item.available_at.utcoffset() == timedelta(hours=5, minutes=30)
+        assert proof.expires_at == (clock[0] + timedelta(minutes=10)).replace(tzinfo=None)
+        assert email_erasure.valid_token(proof, token)
+        assert wake.acknowledged_link_wake(db, identity, expiry_ms)
+        db.rollback()
         retry = wake.deliver_link_with_wake(db, identity)
         assert retry == notifications.SecurityEmailRetry("retry", clock[0] + timedelta(minutes=1))
-        assert scheduled == [clock[0] + timedelta(seconds=30), retry.available_at]
+        assert scheduled == [clock[0] + timedelta(seconds=30)]
         clock[0] = retry.available_at + timedelta(seconds=1)
         assert clock[0] < expiry
-        assert notifications.retry_security_email(db, identity, link_only=True).status == "sent"
-        assert notifications.retry_security_email(db, identity, link_only=True).status == "finished"
+        assert notifications.retry_security_email(db, identity, link_only=True, wake_expires_at_ms=expiry_ms).status == "sent"
+        assert notifications.retry_security_email(db, identity, link_only=True, wake_expires_at_ms=expiry_ms).status == "finished"
         assert len(attempts) == 2 and attempts[0] == attempts[1]
         item = db.get(NotificationOutbox, identity)
         assert item.status == "erasure_sent" and item.payload == {} and item.attempt_count == 2

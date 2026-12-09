@@ -422,3 +422,67 @@ def test_new_statuses_are_disjoint_from_both_actual_historical_worker_selectors(
     assert 'status="pending"' in reset
     assert mail.PENDING != "pending" and mail.PROCESSING != "processing"
     assert mail.UNKNOWN not in {"pending", "processing"}
+
+
+def erasure_wake(flow, monkeypatch):
+    from app.domains.notifications import wake, wake_budget
+    db, _, _ = flow
+    parent = "projects/synthetic-project/locations/us-central1/queues/hirewiz-security-mail-wake"
+    monkeypatch.setenv("SECURITY_MAIL_TASK_WAKE_ENABLED", "true")
+    monkeypatch.setattr(wake, "utcnow", lambda: NOW)
+    monkeypatch.setattr(wake, "_target", lambda: (parent, "https://synthetic.invalid"))
+    db.in_transaction = lambda: db.active
+    # This crypto/ordering fixture is an inert SQL port; the actual common money
+    # guard and durable reservation are exercised in test_security_mail_wake.
+    monkeypatch.setattr(wake_budget, "reserve_wake_work", lambda *_args, **_kwargs: db.trace.append("work_funded"))
+    monkeypatch.setattr(wake_budget, "funded_wake_work", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(wake_budget, "claim_create_call", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(wake_budget, "finish_create_call", lambda *_args, **_kwargs: True)
+    def confirm(_parent, _origin, identity, due, deadline):
+        assert not db.active and not db.locked
+        assert not any(isinstance(row, (NotificationOutbox, PasswordResetToken)) for row in db.rows)
+        assert deadline == NOW + timedelta(minutes=10) and due == NOW + timedelta(seconds=30)
+        db.trace.append("fresh_task_ack")
+        return True
+    monkeypatch.setattr(wake, "_confirm", confirm)
+    return wake
+
+
+def test_erasure_task_ack_precedes_locks_and_atomic_funded_admission(flow, monkeypatch):
+    wake = erasure_wake(flow, monkeypatch)
+    issued(flow)
+    db, _, native_calls = flow
+    assert len(native_calls) == 1
+    item = next(row for row in db.rows if isinstance(row, NotificationOutbox))
+    receipt = next(row for row in db.rows if isinstance(row, AdminAuditEvent))
+    assert wake.acknowledged_link_wake(db, item.id, item.payload["expires_at_ms"])
+    assert receipt.target_id == item.id and receipt.after_state["expires_at_ms"] == int((NOW + timedelta(minutes=10)).timestamp() * 1000)
+    assert set(item.payload) == {"purpose", "proof_id", "expires_at_ms", "ciphertext"}
+    assert db.trace.index("work_funded") < db.trace.index("fresh_task_ack") < db.trace.index(("locked", "User"))
+    assert db.trace.index("fresh_task_ack") < next(i for i, value in enumerate(db.trace) if type(value) is tuple and value[0] == "reserved")
+
+
+def test_erasure_unknown_create_cannot_admit_token_outbox_or_receipt(flow, monkeypatch):
+    wake = erasure_wake(flow, monkeypatch)
+    monkeypatch.setattr(wake, "_confirm", lambda *_: False)
+    db, native, _ = flow
+    with pytest.raises(erasure.ErasureUnavailable):
+        erasure.request_erasure(db, "erasure-owner@example.invalid", now=NOW, read_native=native)
+    assert not any(isinstance(row, (PasswordResetToken, NotificationOutbox, AdminAuditEvent)) for row in db.rows)
+
+
+def test_erasure_precommit_wake_never_extends_expiry_after_owner_lock_wait(flow, monkeypatch):
+    wake = erasure_wake(flow, monkeypatch)
+    db, _, _ = flow
+    clock = [NOW]
+    monkeypatch.setattr(erasure, "utcnow", lambda: clock[0])
+    monkeypatch.setattr(wake, "utcnow", lambda: clock[0])
+    original = Query.with_for_update
+    def lock(query, **kwargs):
+        result = original(query, **kwargs)
+        clock[0] = NOW + timedelta(minutes=10)
+        return result
+    monkeypatch.setattr(Query, "with_for_update", lock)
+    assert erasure.request_erasure(db, "erasure-owner@example.invalid", read_native=lambda *_: "b" * 64) is None
+    assert "fresh_task_ack" in db.trace
+    assert not any(isinstance(row, (PasswordResetToken, NotificationOutbox, AdminAuditEvent)) for row in db.rows)

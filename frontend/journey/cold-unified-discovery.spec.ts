@@ -213,6 +213,7 @@ test("unified pass and reviewed native discovery use actual BFF API SQL with zer
   await expect(page.getByText(`Refunded: ${formatCreditPrice(7900)}`, { exact: true })).toBeVisible();
   const pendingAdjustment = page.getByText("Pending balance adjustment", { exact: true });
   await expect(pendingAdjustment.locator("..").getByText("1", { exact: true })).toBeVisible();
+  await page.getByText("Credit history", { exact: true }).click();
   await expect(page.getByRole("listitem").filter({ hasText: /revoke.*-20/ })).toHaveCount(2);
   const profile = await (await request.get(`${baseURL}/api/account/profile`)).json();
   expect(profile.ai_credits).toBe(0);

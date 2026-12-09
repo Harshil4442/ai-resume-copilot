@@ -162,6 +162,25 @@ def failed_v4_snapshot(path: Path, build: Any) -> dict[str, bytes]:
     return files
 
 
+def _require_job_absent(clients, name, build, *, unverified, exists):
+    """One exact Job GET; only native not-found proves expected absence."""
+    from infra.gcp import schema27_forward_diagnostics as diagnostics
+
+    try:
+        clients.job(name)
+    except clients.errors.HttpError as error:
+        build.need(type(error.status_code) is int and error.status_code == 404, unverified)
+    except diagnostics.ForwardDenied as error:
+        if not (type(error) is diagnostics.ForwardDenied
+                and error.code == "schema27_forward_read_failed"
+                and error.operation == "run_job_read"
+                and type(error.http_status) is int and error.http_status == 404
+                and error.exception_class == "HttpNotFoundError"):
+            raise
+    else:
+        raise build.RefreshDenied(exists)
+
+
 def verify_failed_v4(files: dict[str, bytes], clients: Any, probe: Any, build: Any) -> dict[str, Any]:
     """Read the failed V4 Job and its receipt without conferring acceptance."""
     build.need(set(files) == set(FAILED_V4_FILES) and manifest(files) == FAILED_V4_MANIFEST,
@@ -235,12 +254,9 @@ def verify_failed_v4(files: dict[str, bytes], clients: Any, probe: Any, build: A
         and all(item.get("attempted") is False and item.get("passed") is False for item in receipt.get("cases", [])),
         "document_refresh_failed_v4_receipt_changed")
     corpus_name = probe.PARENT + "/jobs/hirewiz-doc-six-" + handles["corpus"]["nonce"][:12]
-    try:
-        clients.job(corpus_name)
-    except clients.errors.HttpError as error:
-        build.need(error.status_code == 404, "document_refresh_failed_v4_corpus_absence_unverified")
-    else:
-        raise build.RefreshDenied("document_refresh_failed_v4_corpus_exists")
+    _require_job_absent(clients, corpus_name, build,
+        unverified="document_refresh_failed_v4_corpus_absence_unverified",
+        exists="document_refresh_failed_v4_corpus_exists")
     build.need(clients.job(job_name) == job, "document_refresh_failed_v4_job_changed")
     return {"workflow_run": "44263912800", "workflow_attempt": 1, "artifact": FAILED_V4_ARTIFACT,
         "manifest_sha256": FAILED_V4_MANIFEST, "source": FAILED_V4_SOURCE, "build_id": FAILED_V4_BUILD,
@@ -638,12 +654,9 @@ def verify_source_pre_native(files, values, clients, probe, build):
     nonces = (nonce, hashlib.sha256(("inventory:" + nonce).encode()).hexdigest()[:32])
     jobs = [probe.PARENT + "/jobs/hirewiz-doc-six-" + value[:12] for value in nonces]
     for job in jobs:
-        try:
-            clients.job(job)
-        except clients.errors.HttpError as error:
-            build.need(error.status_code == 404, "document_refresh_pre_native_absence_unverified")
-        else:
-            raise build.RefreshDenied("document_refresh_pre_native_job_exists_reconcile_only")
+        _require_job_absent(clients, job, build,
+            unverified="document_refresh_pre_native_absence_unverified",
+            exists="document_refresh_pre_native_job_exists_reconcile_only")
     return {"nonce": nonce, "build_id": identity["build_id"], "image": identity["immutable_image"],
         "manifest_sha256": manifest(files), "native_build_identity_sha256": sha(canonical(actual)),
         "absent_native_job": jobs[0], "absent_native_jobs": jobs, "native_job_http_status": 404,
@@ -778,12 +791,9 @@ def verify_pre_native(files: dict[str, bytes], clients: Any, probe: Any, build: 
     build.need(identity == {key: value for key, value in actual.items() if key != "source_sha256"},
                "document_refresh_pre_native_build_changed")
     job = probe.PARENT + "/jobs/hirewiz-doc-six-" + nonce[:12]
-    try:
-        clients.job(job)
-    except clients.errors.HttpError as error:
-        build.need(error.status_code == 404, "document_refresh_pre_native_absence_unverified")
-    else:
-        raise build.RefreshDenied("document_refresh_pre_native_job_exists_reconcile_only")
+    _require_job_absent(clients, job, build,
+        unverified="document_refresh_pre_native_absence_unverified",
+        exists="document_refresh_pre_native_job_exists_reconcile_only")
     return {"nonce": nonce, "build_id": identity["build_id"], "image": identity["immutable_image"],
             "manifest_sha256": manifest(files), "native_build_identity_sha256": sha(canonical(actual)),
             "absent_native_job": job, "native_job_http_status": 404, "historical_v1": historical_v1}
@@ -920,7 +930,13 @@ def joined(clients: Any, probe: Any, build: Any, failed_jobs: set[str],
                "document_refresh_recovery_failed_job_serving")
     if image != probe.BASE_IMAGE:
         if recover_expired_source:
-            build.infra("document_source_release").verify_expired_current_source_predecessor(image, service)
+            from infra.gcp import schema27_expired_v5_recovery as recovery
+            from infra.gcp import schema27_patched_engine_recovery as patched
+
+            if recovery.selected(application_context) or patched.selected(application_context):
+                application_context.probe.verify_expired_current_source_predecessor(image, service)
+            else:
+                build.infra("document_source_release").verify_expired_current_source_predecessor(image, service)
         elif retire_expired_v2 or rescue_expired_v2:
             # Both explicit paths use the expired predecessor only as historical
             # identity. Its old proof never authorizes a new serving image.
@@ -968,7 +984,7 @@ def failed_v4_claim_body(fact: dict[str, Any], nonce: str) -> dict[str, Any]:
 
 
 def verify_completed_v5_consumer(run: Path, failed_v4: dict[str, Any], files: dict[str, bytes],
-                                 clients: Any, probe: Any, build: Any) -> str:
+                                 clients: Any, probe: Any, build: Any, *, application_context: Any = None) -> str:
     """Consume only this failed original after its claimed V5 successor actually served."""
     private(run, build)
     native, transition, claim = (run / name for name in ("native-proof", "transition", "failed-v4-inventory"))
@@ -998,8 +1014,13 @@ def verify_completed_v5_consumer(run: Path, failed_v4: dict[str, Any], files: di
     source_release = build.infra("document_source_release")
     read_only_release = getattr(clients, "read_only_release", False)
     successor = source_release.SourceProbe(identity, root=build.ROOT, serving_read=True, read_only_release=read_only_release)
-    build.need(identity["kind"] == source_release.v5_build_kind()
-        and asdict(successor._acceptance(clients, fresh=False)) == acceptance,
+    from infra.gcp import schema27_expired_v5_recovery as recovery
+    from infra.gcp import schema27_patched_engine_recovery as patched
+
+    component = (recovery.historical_component(successor, clients)
+                 if recovery.selected(application_context) or patched.selected(application_context)
+                 else asdict(successor._acceptance(clients, fresh=False)))
+    build.need(identity["kind"] == source_release.v5_build_kind() and component == acceptance,
         "document_refresh_failed_v4_completed_acceptance_changed")
     service = clients.service(probe.PARENT + "/services/hirewiz-document-inspector")
     current_image = service["template"]["containers"][0]["image"]
@@ -1042,11 +1063,17 @@ def prepare(directory: Path, history: Path | None, selected: str | None, *, refr
             application_context: Any = None, source_revision: bool = False,
             recover_expired_source: bool = False, source_v5: bool = False) -> str | None:
     build = refresh_module
+    from infra.gcp import schema27_expired_v5_recovery as recovery
+    from infra.gcp import schema27_patched_engine_recovery as patched
+
+    expired_v5 = recovery.selected(application_context)
+    patched_engine = patched.selected(application_context)
     build.need(type(source_revision) is bool, "document_refresh_contract_version_invalid")
     build.need(type(source_v5) is bool and (not source_v5 or recover_expired_source is True),
                "document_refresh_failed_v4_mode_refused")
     build.need(type(recover_expired_source) is bool and (not recover_expired_source
-        or not (source_revision and not source_v5 or retire_expired_v2 or rescue_expired_v2 or resuming_original)
+        or not (source_revision and not source_v5 and not patched_engine
+                or retire_expired_v2 or rescue_expired_v2 or resuming_original)
         and selected is None and application_context is not None),
         "document_refresh_expired_source_mode_refused")
     build.need(type(retire_expired_v2) is bool and type(rescue_expired_v2) is bool
@@ -1177,8 +1204,8 @@ def prepare(directory: Path, history: Path | None, selected: str | None, *, refr
                "document_rescue_prior_completed_journal_required")
     build.need(not source_v5 or failed_v4_files is not None, "document_refresh_failed_v4_artifact_required")
     if failed_v4_files is not None and not source_v5:
-        build.need(not (source_revision or retire_expired_v2 or rescue_expired_v2
-            or resuming_original or recover_expired_source or selected is not None),
+        build.need(not (source_revision and not patched_engine or retire_expired_v2 or rescue_expired_v2
+            or resuming_original or recover_expired_source and not (expired_v5 or patched_engine) or selected is not None),
             "document_refresh_failed_v4_mode_refused")
         build.need(len(completed_v5_consumers) == 1 and application_context is not None,
                    "document_refresh_failed_v4_completed_consumer_required")
@@ -1210,10 +1237,9 @@ def prepare(directory: Path, history: Path | None, selected: str | None, *, refr
             or failed_v4_files is not None):
         return None
     probe = build.infra("document_refresh_probe")
-    if type(application_context).__module__ == "infra.gcp.schema27_mixed_maintenance":
-        from infra.gcp import schema27_mixed_maintenance as forward
+    from infra.gcp import schema27_mixed_maintenance as forward
 
-        build.need(forward.selected(application_context), "document_refresh_published_identity_mode_required")
+    if forward.selected(application_context):
         probe = application_context.probe
     clients = probe.Clients()
     try:
@@ -1223,8 +1249,9 @@ def prepare(directory: Path, history: Path | None, selected: str | None, *, refr
             verify_failed_v4_serving(clients, probe, build)
         elif failed_v4 is not None:
             assert failed_v4_files is not None
+            options = {"application_context": application_context} if expired_v5 or patched_engine else {}
             expected_image = verify_completed_v5_consumer(completed_v5_consumers[0], failed_v4,
-                failed_v4_files, clients, probe, build)
+                failed_v4_files, clients, probe, build, **options)
         facts = {}
         for job, (files, raw, original_path) in records.items():
             fact = verify_failed(original_path, files, clients, probe, build)

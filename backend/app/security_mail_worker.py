@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import timedelta
 from typing import Literal, cast
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 
+from .domains.common import utcnow
 from .resume_upload_worker import CallerConfig, _caller_config, _require_empty_body, authenticate
 
 DeliveryStatus = Literal["sent", "finished", "retry", "unavailable"]
@@ -34,12 +36,12 @@ def caller_config() -> CallerConfig:
     raise HTTPException(503, "security_mail_configuration_unavailable") from None
 
 
-def execute(notification_id: str) -> DeliveryStatus:
+def execute(notification_id: str, expires_at_ms: int | None = None) -> DeliveryStatus:
     from .database import SessionLocal
     from .domains.notifications.service import retry_security_email
 
     with SessionLocal() as db:
-        return retry_security_email(db, notification_id, link_only=True).status
+        return retry_security_email(db, notification_id, link_only=True, wake_expires_at_ms=expires_at_ms).status
 
 
 @app.middleware("http")
@@ -55,12 +57,16 @@ def health() -> dict[str, object]:
 
 
 @app.post(ROUTE + "/{notification_id}")
-async def deliver(request: Request, notification_id: str) -> Response:
+@app.post(ROUTE + "/{notification_id}/{expiry}")
+async def deliver(request: Request, notification_id: str, expiry: str | None = None) -> Response:
     if os.getenv("SERVICE_ROLE") != WORKER or os.getenv("SECURITY_MAIL_WORKER_ENABLED") != "true":
         raise HTTPException(503, "security_mail_wake_disabled")
     if not re.fullmatch(r"ntf_[a-f0-9]{32}", notification_id):
         raise HTTPException(400, "security_mail_wake_refused")
-    expected_path = f"{ROUTE}/{notification_id}".encode("ascii")
+    if expiry is not None and re.fullmatch(r"[1-9][0-9]{12}", expiry) is None:
+        raise HTTPException(400, "security_mail_wake_refused")
+    suffix = f"/{expiry}" if expiry is not None else ""
+    expected_path = f"{ROUTE}/{notification_id}{suffix}".encode("ascii")
     if request.url.query or request.scope.get("raw_path") != expected_path:
         raise HTTPException(400, "security_mail_wake_refused")
     try:
@@ -71,8 +77,17 @@ async def deliver(request: Request, notification_id: str) -> Response:
         await _require_empty_body(request)
     except HTTPException:
         raise HTTPException(400, "security_mail_wake_refused") from None
+    expires_at_ms = int(expiry) if expiry is not None else None
+    if expires_at_ms is not None:
+        now = utcnow()
+        if expires_at_ms <= int(now.timestamp() * 1000):
+            # Orphan tasks end without SQL, after authenticating the caller.
+            return Response(status_code=204)
+        if expires_at_ms > int((now + timedelta(minutes=15)).timestamp() * 1000):
+            raise HTTPException(400, "security_mail_wake_refused")
     try:
-        outcome = await run_in_threadpool(execute, notification_id)
+        outcome = (await run_in_threadpool(execute, notification_id, expires_at_ms)
+            if expires_at_ms is not None else await run_in_threadpool(execute, notification_id))
     except Exception:
         # Exception text can contain data from the database or mail provider.
         raise HTTPException(503, "security_mail_wake_unavailable") from None
