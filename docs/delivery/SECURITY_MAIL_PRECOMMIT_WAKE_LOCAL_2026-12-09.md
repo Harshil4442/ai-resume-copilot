@@ -136,11 +136,15 @@ requires its separate schema/native fixture and is not claimed executed here.
 
 This is ready for source review, not activation. There is no approved production
 wake envelope, fresh shared funding allocation, actual monetary settlement or
-provider-wide budget proof in this patch. The existing generic measured-expense
-settler can address a reservation by ID, but operational orphan/unknown task
-reconciliation and its immutable task-to-hold audit mapping still need a reviewed
-runbook. A `FreeCoreRequest`-based success path cannot be used to release these
-holds, and there is no automatic expiry/refund.
+provider-wide budget proof in this patch. The source-only reconciliation gap is
+now implemented and locally verified in the follow-on purpose-bound lane
+documented in [SECURITY_MAIL_WAKE_RECONCILIATION.md](SECURITY_MAIL_WAKE_RECONCILIATION.md).
+Use its reviewed schema27 wrapper, frozen exact control snapshot and independent
+native termination/complete measured-cost evidence. Missing logical FINISH may be
+resolved only through the separately reviewed native-closure path; it does not
+invent ACK/FINISH or release funds. The generic low-level setter is not an
+operator bypass, and the ordinary `FreeCoreRequest` rule is unchanged. There is
+no automatic expiry/refund or real settlement evidence.
 
 Verify actual deployed table compatibility and precise API/worker SQL grants,
 retained security audit access, private service IAM/OIDC subject and audience,

@@ -150,11 +150,12 @@ def test_task_survives_sql_rollback_or_lost_commit_ack(task_client, admission, m
     _, client = task_client
     with factory() as db:
         commit = db.commit
-        commits = []
         def crash():
-            commits.append(True)
-            if len(commits) == 1:
-                return commit()  # The independent infrastructure hold commits first.
+            # Infrastructure and logical-control commits contain no reset token.
+            # Fail only the final funded token/outbox transaction, even if its
+            # INSERT was already autoflushed by a proof read.
+            if db.query(PasswordResetToken.id).first() is None:
+                return commit()
             if committed:
                 commit()
             raise RuntimeError("Synthetic crash at SQL commit acknowledgement")

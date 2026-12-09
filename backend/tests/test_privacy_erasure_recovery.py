@@ -436,6 +436,8 @@ def erasure_wake(flow, monkeypatch):
     # guard and durable reservation are exercised in test_security_mail_wake.
     monkeypatch.setattr(wake_budget, "reserve_wake_work", lambda *_args, **_kwargs: db.trace.append("work_funded"))
     monkeypatch.setattr(wake_budget, "funded_wake_work", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(wake_budget, "claim_create_call", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(wake_budget, "finish_create_call", lambda *_args, **_kwargs: True)
     def confirm(_parent, _origin, identity, due, deadline):
         assert not db.active and not db.locked
         assert not any(isinstance(row, (NotificationOutbox, PasswordResetToken)) for row in db.rows)

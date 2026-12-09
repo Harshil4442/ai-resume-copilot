@@ -163,7 +163,7 @@ def _attempt_id(notification_id: str, ordinal: int) -> str:
     return "mailwakeatt_" + hashlib.sha256(f"{notification_id}:{ordinal}".encode()).hexdigest()[:52]
 
 
-def begin_wake_attempt(db: Session, notification_id: str, expires_at_ms: int) -> Literal["admitted", "exhausted", "unavailable"]:
+def begin_wake_attempt(db: Session, notification_id: str, expires_at_ms: int) -> Literal["admitted", "exhausted", "frozen", "unavailable"]:
     """Commit one irreversible processing attempt before touching the outbox.
 
     Queue delivery can duplicate or race. Lock the detached hold, keep every
@@ -179,6 +179,9 @@ def begin_wake_attempt(db: Session, notification_id: str, expires_at_ms: int) ->
         if hold is None or not funded_wake_work(db, notification_id, expires_at_ms):
             db.rollback()
             return "unavailable"
+        if frozen(db, notification_id):
+            db.rollback()
+            return "frozen"
         rows = db.query(AdminAuditEvent).filter_by(action=ATTEMPT_ACTION, target_id=notification_id).limit(MAX_WORKER_ATTEMPTS + 1).all()
         ordinals = set()
         for row in rows:
@@ -211,7 +214,106 @@ def begin_wake_attempt(db: Session, notification_id: str, expires_at_ms: int) ->
             before_state={}, after_state={"notification_id": notification_id,
                 "expires_at_ms": expires_at_ms, "ordinal": ordinal}, created_at=utcnow()))
         db.commit()
+        db.info[_ATTEMPT_INFO] = (notification_id, expires_at_ms, ordinal)
         return "admitted"
     except Exception:  # noqa: BLE001 -- unknown BEGIN commit spends the attempt.
         db.rollback()
         return "unavailable"
+
+
+CREATE_BEGIN_ACTION = "security_mail_wake_create_begun_v1"
+CREATE_FINISH_ACTION = "security_mail_wake_create_finished_v1"
+FINISH_ACTION = "security_mail_wake_worker_finished_v1"
+FREEZE_ACTION = "security_mail_wake_frozen_v1"
+_ATTEMPT_INFO = "security_mail_wake_processing_attempt"
+
+
+def control_id(notification_id: str, kind: str, ordinal: int = 0) -> str:
+    return "mwctl_" + hashlib.sha256(f"{notification_id}:{kind}:{ordinal}".encode()).hexdigest()[:58]
+
+
+def frozen(db: Session, notification_id: str) -> bool:
+    # Even a malformed marker closes execution; the operator must resolve it.
+    return db.get(AdminAuditEvent, control_id(notification_id, "freeze")) is not None
+
+
+def _control_record(db, notification_id, action, kind, value, *, ordinal=0):
+    row = AdminAuditEvent(id=control_id(notification_id, kind, ordinal), actor_user_id=None,
+        actor_email="security-mail-wake@system.invalid", action=action,
+        target_type="notification_outbox", target_id=notification_id,
+        reason="Durable security mail wake logical execution control", before_state={},
+        after_state=value, created_at=utcnow())
+    db.add(row)
+    return row
+
+
+def claim_create_call(db: Session, notification_id: str, expires_at_ms: int) -> bool:
+    """A freeze fences future create claims; an admitted claim stays unknown until closed."""
+    try:
+        hold = db.query(FreeCoreReservation).filter_by(id=_funding_id(notification_id)).with_for_update().one_or_none()
+        if (hold is None or not funded_wake_work(db, notification_id, expires_at_ms)
+                or frozen(db, notification_id)
+                or db.get(AdminAuditEvent, control_id(notification_id, "create_begin")) is not None):
+            db.rollback()
+            return False
+        intent = db.get(AdminAuditEvent, _audit_id(notification_id))
+        _control_record(db, notification_id, CREATE_BEGIN_ACTION, "create_begin",
+            {"notification_id": notification_id, "expires_at_ms": expires_at_ms,
+             "intent_sha256": payload_fingerprint(intent.after_state)})
+        db.commit()
+        return True
+    except Exception:  # noqa: BLE001 -- unknown BEGIN never authorizes another RPC.
+        db.rollback()
+        return False
+
+
+def finish_create_call(db: Session, notification_id: str, expires_at_ms: int, *, acknowledged: bool) -> bool:
+    """Record local RPC return, never provider termination or complete native cost."""
+    db.rollback()
+    try:
+        hold = db.query(FreeCoreReservation).filter_by(id=_funding_id(notification_id)).with_for_update().one_or_none()
+        begin = db.get(AdminAuditEvent, control_id(notification_id, "create_begin"))
+        if hold is None or begin is None:
+            raise WakeFundingUnavailable()
+        value = {"notification_id": notification_id, "expires_at_ms": expires_at_ms,
+            "begin_sha256": payload_fingerprint(begin.after_state),
+            "logical_outcome": "acknowledged" if acknowledged else "unknown"}
+        existing = db.get(AdminAuditEvent, control_id(notification_id, "create_finish"))
+        if existing is None:
+            _control_record(db, notification_id, CREATE_FINISH_ACTION, "create_finish", value)
+        elif existing.action != CREATE_FINISH_ACTION or existing.after_state != value:
+            raise WakeFundingUnavailable()
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        return False
+
+
+def finish_wake_attempt(db: Session, notification_id: str, expires_at_ms: int, *, outcome: str) -> bool:
+    """Close only this session's acknowledged BEGIN; a crash leaves it unresolved."""
+    binding = db.info.pop(_ATTEMPT_INFO, None)
+    if binding is None:
+        return True
+    if binding[:2] != (notification_id, expires_at_ms):
+        db.rollback()
+        return False
+    ordinal = binding[2]
+    db.rollback()
+    try:
+        hold = db.query(FreeCoreReservation).filter_by(id=_funding_id(notification_id)).with_for_update().one_or_none()
+        begin = db.get(AdminAuditEvent, _attempt_id(notification_id, ordinal))
+        if hold is None or begin is None or outcome not in {"sent", "finished", "retry", "unavailable", "exception"}:
+            raise WakeFundingUnavailable()
+        value = {"notification_id": notification_id, "expires_at_ms": expires_at_ms,
+            "ordinal": ordinal, "begin_sha256": payload_fingerprint(begin.after_state), "logical_outcome": outcome}
+        existing = db.get(AdminAuditEvent, control_id(notification_id, "finish", ordinal))
+        if existing is None:
+            _control_record(db, notification_id, FINISH_ACTION, "finish", value, ordinal=ordinal)
+        elif existing.action != FINISH_ACTION or existing.after_state != value:
+            raise WakeFundingUnavailable()
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        return False

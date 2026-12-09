@@ -87,6 +87,15 @@ completed native attempt. Queued or running work and cancellation before a
 claim remain held. The operator must still review the original execution
 evidence. Settlement leaves the run and result binding as recorded.
 
+Security-mail wake infrastructure holds have a separate strict purpose path:
+[SECURITY_MAIL_WAKE_RECONCILIATION.md](SECURITY_MAIL_WAKE_RECONCILIATION.md).
+A wake-shaped prefix, operation or route cannot fall through the ordinary erased
+free-core allowance. Complete frozen create/worker controls or independently
+reviewed resolution of exact unknown calls and native termination evidence are
+required for both live and erased owners. Use the purpose wrapper; never invoke
+the low-level accounting setter as a shortcut. Positive receipt, custody,
+preimage, replay and transactional accounting rules remain the existing engine.
+
 ## Capture, review and apply
 
 Use an owned canonical private directory (`0700`) and regular non-symlink files

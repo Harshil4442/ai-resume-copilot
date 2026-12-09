@@ -118,12 +118,17 @@ def acknowledge_link_wake(db: Session, notification_id: str, expires_at: datetim
     now = utcnow()
     if now + WAKE_DELAY >= expires:
         raise LinkWakeUnavailable()
+    from .wake_budget import claim_create_call, finish_create_call
+    expiry_ms = int(expires.timestamp() * 1000)
+    if not claim_create_call(db, notification_id, expiry_ms):
+        raise LinkWakeUnavailable()
     try:
         confirmed = _confirm(*target, notification_id, now + WAKE_DELAY, expires)
     except Exception:  # noqa: BLE001 -- no provider detail or uncertain admission.
         confirmed = False
+    if not finish_create_call(db, notification_id, expiry_ms, acknowledged=confirmed):
+        raise LinkWakeUnavailable()
     acknowledged = int(utcnow().timestamp() * 1000)
-    expiry_ms = int(expires.timestamp() * 1000)
     if not confirmed or acknowledged >= expiry_ms:
         raise LinkWakeUnavailable()
     return LinkWakeProof(notification_id, expiry_ms, _task_name(target[0], notification_id), acknowledged)
@@ -147,9 +152,11 @@ def record_link_wake(db: Session, proof: LinkWakeProof | None, notification_id: 
     if proof is None:
         return
     expiry_ms = int(as_utc(expires_at).timestamp() * 1000)
+    from ..free_core.models import FreeCoreReservation
+    from .wake_budget import _funding_id, frozen, funded_wake_work
+    db.query(FreeCoreReservation).filter_by(id=_funding_id(notification_id)).with_for_update().one_or_none()
     current = int(utcnow().timestamp() * 1000)
-    from .wake_budget import funded_wake_work
-    if (not _valid_proof(proof, notification_id, expiry_ms) or not proof.acknowledged_at_ms <= current < expiry_ms
+    if (frozen(db, notification_id) or not _valid_proof(proof, notification_id, expiry_ms) or not proof.acknowledged_at_ms <= current < expiry_ms
             or not funded_wake_work(db, notification_id, expiry_ms, task_name=proof.task_name)):
         raise LinkWakeUnavailable()
     db.add(AdminAuditEvent(id=_proof_id(notification_id), actor_user_id=None,

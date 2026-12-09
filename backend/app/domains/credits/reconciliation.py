@@ -267,6 +267,10 @@ def _terminal(db: Session, row, receipt: NativeExpenseReceipt, terminal: Termina
         # mandatory whether that native work completed or failed.
         _need(row.delivery_state in {expected, "cancelled"}, "native_work_not_terminal")
     else:
+        from ..notifications.wake_reconciliation import is_wake_purpose, require_terminal
+        if is_wake_purpose(row):
+            require_terminal(db, row, receipt, terminal)
+            return
         _need(terminal.financial_group_id is None and terminal.reservation_id == row.id,
               "native_execution_correlation_mismatch")
         request = db.query(FreeCoreRequest).filter_by(reservation_id=row.id).populate_existing().one_or_none()
