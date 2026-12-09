@@ -30,7 +30,7 @@ def configured() -> bool:
     return bool((os.getenv("RESEND_API_KEY") or "").strip() and (os.getenv("EMAIL_FROM") or "").strip())
 
 
-def enqueue(db: Session, *, user_id: int, recipient: str, reset_id: str, token: str, expires_at: datetime) -> NotificationOutbox:
+def enqueue(db: Session, *, user_id: int, recipient: str, reset_id: str, token: str, expires_at: datetime, notification_id: str | None = None) -> NotificationOutbox:
     from .mail_budget import reserve_messages
     reserve_messages(db, ["password-reset:" + reset_id, "password-changed:" + reset_id],
         category="password_reset", expires_at=expires_at)
@@ -38,7 +38,7 @@ def enqueue(db: Session, *, user_id: int, recipient: str, reset_id: str, token: 
     nonce = os.urandom(12)
     encrypted = AESGCM(_key()).encrypt(nonce, token.encode(), _aad(reset_id, recipient, expiry))
     now = utcnow()
-    item = NotificationOutbox(id=public_id("ntf"), user_id=user_id, notification_type="password_reset", channel="email",
+    item = NotificationOutbox(id=notification_id or public_id("ntf"), user_id=user_id, notification_type="password_reset", channel="email",
         recipient=recipient, payload={"reset_id": reset_id, "expires_at_ms": expiry,
         "ciphertext": base64.urlsafe_b64encode(nonce + encrypted).decode()},
         idempotency_key="password-reset:" + reset_id, status="pending", attempt_count=0,

@@ -267,17 +267,38 @@ def _security_email_state(db: Session, item: models.NotificationOutbox | None, n
     return SecurityEmailRetry("finished")
 
 
-def retry_security_email(db: Session, notification_id: str, *, link_only: bool = False) -> SecurityEmailRetry:
+def retry_security_email(db: Session, notification_id: str, *, link_only: bool = False,
+                         wake_expires_at_ms: int | None = None) -> SecurityEmailRetry:
     """Process one previously accepted outbox ID in a dedicated worker session."""
     if type(notification_id) is not str or re.fullmatch(r"ntf_[a-f0-9]{32}", notification_id) is None:
         raise ValueError("Invalid security email ID")
     from . import password_reset, privacy_erasure
 
-    item = _security_email_row(db, notification_id, link_only=link_only)
     now = utcnow()
+    if wake_expires_at_ms is not None:
+        if not link_only or type(wake_expires_at_ms) is not int:
+            raise ValueError("Invalid security email wake expiry")
+        if int(now.timestamp() * 1000) >= wake_expires_at_ms:
+            return SecurityEmailRetry("finished")
+        from .wake_budget import begin_wake_attempt
+        attempt = begin_wake_attempt(db, notification_id, wake_expires_at_ms)
+        if attempt != "admitted":
+            # Exhaustion is a terminal task outcome recorded in detached audit.
+            # The unchanged sweep still owns any accepted pending mail row.
+            return SecurityEmailRetry("finished" if attempt == "exhausted" else "unavailable")
+    item = _security_email_row(db, notification_id, link_only=link_only)
     if item is None:
         db.rollback()
-        return SecurityEmailRetry("finished")
+        # A pre-admission task may arrive before its atomic SQL commit, or
+        # survive a rollback/lost create ACK. Only its fixed expiry ends retry.
+        return SecurityEmailRetry("retry" if wake_expires_at_ms is not None else "finished")
+    if wake_expires_at_ms is not None:
+        from .wake import acknowledged_link_wake
+        if (not acknowledged_link_wake(db, notification_id, wake_expires_at_ms)
+                or item.status in {"pending", privacy_erasure.PENDING}
+                and (item.payload or {}).get("expires_at_ms") != wake_expires_at_ms):
+            db.rollback()
+            return SecurityEmailRetry("unavailable")
     erasure = item.notification_type == privacy_erasure.TYPE
     lane = privacy_erasure if erasure else password_reset
     if item.status != (privacy_erasure.PENDING if erasure else "pending"):

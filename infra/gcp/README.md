@@ -205,16 +205,59 @@ account. Read actual delivery evidence when an incident occurs.
 
 ### Private security link wake
 
-The optional queue can retry one committed password-reset or privacy-erasure email
-at a time. Both runtime flags and the Terraform lane default off. Keep immediate
-delivery and the existing scheduled sweep active during qualification.
+This source-only candidate can wake one password-reset or privacy-erasure link
+by fixed notification ID and absolute expiry. Both runtime flags and the Terraform
+lane remain default off. Keep immediate delivery and both existing five-minute
+maintenance schedules active during qualification. This protocol does not qualify
+whole-database idle time or the Free infrastructure budget.
 
-An unacknowledged publication can be attempted once more, with the same task
-name and the committed retry time, when immediate delivery leaves the link
-pending. The exact receiver cancels an expired pending link and clears its
-payload. In-flight and unknown provider outcomes still use their existing
-recovery rules. Keep the five-minute sweep as coverage for interruptions
-between outbox commit and task publication.
+Before creating a task, the API must commit a detached infrastructure reservation
+and once-only create intent under the existing shared global money locks. There
+is no default `SECURITY_MAIL_WAKE_ENVELOPE_JSON`. A separate reviewed positive-cost
+envelope must bind the SHA-256 of the exact current `FREE_CORE_POLICY_JSON`, its
+funding period and the `security.mail.wake.v1` route allocation. It funds one
+create plus all 64 possible receiver attempts, authentication, worker CPU/memory,
+SQL, logs and retained storage, including orphan/unknown/failed work. The
+`dispatch_deadline_seconds=60` field is a task deadline, not a process-kill or
+billable-instance duration bound. `receiver_attempt_minor` must fund the complete
+native-verified startup/boost/request/shutdown, DB/log/auth and cancellation
+behavior; that resource and billing envelope remains an activation gate.
+The adapter uses the existing `free_core_reservations` table and common global, route, account
+and shared-allocation guards; it does not add security mail to the free-core
+processing operation catalog or create a `FreeCoreRequest`. `FREE_CORE_ENABLED`
+does not authorize or bypass this separate wake allowance.
+
+A fresh successful named-task create acknowledgement then precedes the funded
+mail/token/outbox transaction. The exact acknowledgement is recorded atomically
+with that transaction using the same ID and expiry, without changing encrypted
+mail payload fields. No SQL transaction crosses a task or mail provider call.
+Timeout, unknown response, `AlreadyExists` and wrong-name responses never admit
+new token/outbox rows. The create intent cannot fund a repeated create, and a
+60-second owner cooldown plus the explicit account and global limits bounds new
+IDs. All infrastructure holds remain reserved after those outcomes, SQL rollback,
+owner deletion and budget rollover; link expiry does not refund incurred or
+unknown costs. The existing three-send mail envelope remains separate.
+
+The new authenticated expiry-bearing receiver retries a missing outbox row until
+the immutable expiry, so early delivery cannot acknowledge a future commit. It
+commits a locked, detached worker BEGIN audit before reading the outbox and
+admits at most 64 processing attempts across duplicate/parallel callbacks. A lost
+BEGIN acknowledgement remains charged. Exhaustion is recorded and acknowledges
+the task without further outbox processing; the unchanged sweep retains accepted
+pending-mail obligations. Released or settled holds cannot fund new processing.
+The receiver verifies the funded intent and exact task acknowledgement before
+sending. Authentication and admission overhead are not claimed free. After
+expiry it acknowledges without SQL, including orphan tasks whose final mail
+transaction rolled back. The old bodyless exact-ID receiver remains for already
+published committed tasks. In-flight leases, unknown-send idempotency and expired
+legacy-row cancellation retain their existing behavior. The candidate queue
+settings are 64 attempts and a 1200-second retry duration with 30–60 second
+backoff; actual retry timing, duplicate/admission overhead and service resource/billing
+bounds still need native proof.
+
+Retain the five-minute sweep and current schedules. See
+[`SECURITY_MAIL_PRECOMMIT_WAKE_LOCAL_2026-12-09.md`](../../docs/delivery/SECURITY_MAIL_PRECOMMIT_WAKE_LOCAL_2026-12-09.md)
+for local evidence, funding and rollout gaps.
 
 The queue requires a separately reviewed, internal-only Cloud Run service named
 `hirewiz-security-mail-worker` in the same project and region. Use the default
@@ -223,8 +266,9 @@ digest-pinned image with
 `uvicorn app.security_mail_worker:app --host 0.0.0.0 --port 8080 --no-access-log`.
 The service entry point exposes only health and exact-ID delivery. Limit its
 concurrency to one and its request timeout to less than the 60-second task
-deadline. The application emits fixed status codes and receives only an opaque
-outbox ID. Cloud Run request logs can still contain that opaque path identifier.
+deadline. The application emits fixed status codes and receives an opaque outbox ID plus
+its absolute expiry for the new route. Cloud Run request logs can contain those
+path values.
 
 Prepare the worker runtime separately from the queue caller. Existing outbox
 ciphertext needs the current security-email key custody. Delivery needs the
@@ -244,5 +288,8 @@ numeric `uniqueId`. The API needs the same project and audience,
 Enable `SECURITY_MAIL_WORKER_ENABLED` in isolated staging and verify that a
 real queue-generated OIDC token reaches the exact POST path and an unapproved
 caller cannot reach SQL. Use synthetic outbox records and a controlled mail
-provider. Turn on `SECURITY_MAIL_TASK_WAKE_ENABLED` only after those checks
-and the worker and queue readbacks pass.
+provider. Verify the existing reservation table, exact audit/hold grants and an
+invoice-backed complete wake envelope inside the same current shared funding
+allocation. Resolve worker resource bounds, orphan/unknown reconciliation and
+retained audit permissions. Turn on `SECURITY_MAIL_TASK_WAKE_ENABLED` only after
+those checks and the worker and queue readbacks pass.

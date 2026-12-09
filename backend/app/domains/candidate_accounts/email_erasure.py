@@ -23,6 +23,7 @@ from ..career.evidence_write_fence import require_installed
 from ..common import as_utc, public_id, utcnow
 from ..notification_consent.schema_compat import projection_available
 from ..notifications import privacy_erasure as mail
+from ..notifications import wake
 from . import deletion_provenance as native
 from .account_erasure import erase_account_sql, lock_account_erasure
 
@@ -149,6 +150,11 @@ def request_erasure(db: Session, email: str, *, now: datetime | None = None, rea
         status="PENDING", created_at=issued_at, expires_at=issued_at + TTL)
     token = issue_token(row)
     row.token_sha256 = lookup(token)
+    notification_id = public_id("ntf") if wake.enabled() else None
+    try:
+        wake_proof = wake.acknowledge_link_wake(db, notification_id, row.expires_at, user_id=before[0]) if notification_id else None
+    except wake.LinkWakeUnavailable:
+        raise ErasureUnavailable() from None
     owner = db.query(User).filter_by(id=before[0]).with_for_update().one_or_none()
     account = db.query(CandidatePasswordAccount).filter_by(user_id=before[0]).with_for_update().one_or_none()
     try:
@@ -176,7 +182,13 @@ def request_erasure(db: Session, email: str, *, now: datetime | None = None, rea
     for old in db.query(PasswordResetToken).filter_by(user_id=owner.id, purpose=PURPOSE, status="PENDING"):
         old.status, old.consumed_at = "INVALIDATED", current
     db.add(row)
-    item = mail.enqueue(db, user_id=owner.id, recipient=recipient, proof_id=row.id, token=token, expires_at=row.expires_at)
+    item = mail.enqueue(db, user_id=owner.id, recipient=recipient, proof_id=row.id, token=token,
+        expires_at=row.expires_at, notification_id=notification_id)
+    try:
+        wake.record_link_wake(db, wake_proof, item.id, row.expires_at)
+    except wake.LinkWakeUnavailable:
+        db.rollback()
+        return None
     if clock() >= as_utc(row.expires_at):
         db.rollback()
         return None

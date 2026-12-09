@@ -34,14 +34,14 @@ def _aad(proof_id, recipient, expiry):
     return json.dumps([PURPOSE.decode(), proof_id, recipient, expiry], separators=(",", ":")).encode()
 
 
-def enqueue(db, *, user_id, recipient, proof_id, token, expires_at):
+def enqueue(db, *, user_id, recipient, proof_id, token, expires_at, notification_id=None):
     from .mail_budget import reserve_messages
     key = "privacy-erasure:" + proof_id
     reserve_messages(db, [key], category=TYPE, expires_at=expires_at)
     expiry = int(as_utc(expires_at).timestamp() * 1000)
     nonce, now = os.urandom(12), utcnow()
     encrypted = AESGCM(_key()).encrypt(nonce, token.encode(), _aad(proof_id, recipient, expiry))
-    item = NotificationOutbox(id=public_id("ntf"), user_id=user_id, notification_type=TYPE, channel="email",
+    item = NotificationOutbox(id=notification_id or public_id("ntf"), user_id=user_id, notification_type=TYPE, channel="email",
         recipient=recipient, payload={"purpose": TYPE, "proof_id": proof_id, "expires_at_ms": expiry,
             "ciphertext": base64.urlsafe_b64encode(nonce + encrypted).decode()}, idempotency_key=key,
         status=PENDING, attempt_count=0, available_at=now, created_at=now, updated_at=now)

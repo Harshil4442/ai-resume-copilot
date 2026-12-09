@@ -15,6 +15,7 @@ from ...models import CandidatePasswordAccount, PasswordResetToken, User
 from ...security import JWT_SECRET, hash_password
 from ..common import as_utc, public_id, utcnow
 from ..notifications import password_reset as delivery
+from ..notifications import wake
 from ..recovery.store import GuardDenied
 from .service import production_candidate_accounts, revision_from_row
 
@@ -72,9 +73,29 @@ def _native(db: Session, owner: User) -> str | None:
 def request_reset(db: Session, email: str, *, now: datetime | None = None) -> str | None:
     if not delivery.configured():
         raise ResetUnavailable()
+    fixed_now = now
     now = now or utcnow()
+    expires_at, notification_id, wake_proof = now + TTL, None, None
+    if wake.enabled():
+        # A preliminary lookup avoids creating tasks for unknown mailboxes. No
+        # caller mutations may be discarded to cross the provider boundary.
+        if db.new or db.dirty or db.deleted:
+            raise ResetUnavailable()
+        owner_id = db.query(User.id).filter_by(email=email.strip().lower()).scalar()
+        last = (db.query(PasswordResetToken.created_at).filter_by(user_id=owner_id, purpose="password_reset")
+            .order_by(PasswordResetToken.created_at.desc()).first()) if owner_id is not None else None
+        db.rollback()
+        if owner_id is None or last is not None and now < as_utc(last[0]) + COOLDOWN:
+            return None
+        notification_id = public_id("ntf")
+        try:
+            wake_proof = wake.acknowledge_link_wake(db, notification_id, expires_at, user_id=owner_id)
+        except wake.LinkWakeUnavailable:
+            raise ResetUnavailable() from None
+    # All owner, cooldown and native-state checks are repeated under their
+    # original locks after the independent task acknowledgement.
     owner = db.query(User).filter_by(email=email.strip().lower()).with_for_update().one_or_none()
-    if owner is None:
+    if owner is None or wake_proof is not None and owner.id != owner_id:
         db.rollback()
         return None
     last = db.query(PasswordResetToken).filter_by(user_id=owner.id, purpose="password_reset").order_by(PasswordResetToken.created_at.desc()).first()
@@ -86,15 +107,24 @@ def request_reset(db: Session, email: str, *, now: datetime | None = None) -> st
     except GuardDenied:
         db.rollback()
         return None  # A pending/deleting native account cannot be silently recovered.
+    if wake_proof is not None and (fixed_now or utcnow()) >= expires_at:
+        db.rollback()
+        return None
     for old in db.query(PasswordResetToken).filter_by(user_id=owner.id, purpose="password_reset", status="PENDING"):
         old.status, old.consumed_at = "INVALIDATED", now
     row = PasswordResetToken(id=public_id("rst"), purpose="password_reset", user_id=owner.id,
         email_sha256=digest(owner.email), credential_sha256=digest(owner.password_hash), native_revision_sha256=native,
-        legacy_epoch=int(owner.credential_epoch or 0), status="PENDING", created_at=now, expires_at=now + TTL)
+        legacy_epoch=int(owner.credential_epoch or 0), status="PENDING", created_at=now, expires_at=expires_at)
     token = _issue_token(row)
     row.token_sha256 = digest(token)
     db.add(row)
-    item = delivery.enqueue(db, user_id=owner.id, recipient=owner.email, reset_id=row.id, token=token, expires_at=row.expires_at)
+    item = delivery.enqueue(db, user_id=owner.id, recipient=owner.email, reset_id=row.id, token=token,
+        expires_at=row.expires_at, notification_id=notification_id)
+    try:
+        wake.record_link_wake(db, wake_proof, item.id, row.expires_at)
+    except wake.LinkWakeUnavailable:
+        db.rollback()
+        return None
     identifier = item.id
     db.commit()
     return identifier

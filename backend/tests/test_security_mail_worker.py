@@ -91,7 +91,7 @@ def test_disabled_or_misconfigured_receiver_does_not_verify_or_execute(transport
     ("POST", PATH, '{"forbidden":"body"}', 400),
     ("POST", PATH + "/", "", 404),
     ("GET", PATH, "", 405),
-    ("POST", worker.ROUTE + "/extra/" + IDENTITY, "", 404),
+    ("POST", worker.ROUTE + "/extra/" + IDENTITY, "", 400),
 ])
 def test_route_refusals_never_execute(transport, monkeypatch, method, path, body, status):
     client, _ = transport
@@ -134,3 +134,65 @@ def test_exact_worker_scope_cannot_send_a_password_change_notice(transport, monk
     with factory() as db:
         assert db.get(NotificationOutbox, IDENTITY).status == "pending"
     engine.dispose()
+
+
+@pytest.mark.parametrize(("outcome", "status"), [("sent", 204), ("finished", 204), ("retry", 409), ("unavailable", 503)])
+def test_precommit_route_passes_immutable_expiry_after_authentication(transport, monkeypatch, outcome, status):
+    client, verify = transport
+    expiry_ms = int((utcnow() + timedelta(minutes=10)).timestamp() * 1000)
+    execute = MagicMock(return_value=outcome)
+    monkeypatch.setattr(worker, "execute", execute)
+    response = client.post(f"{PATH}/{expiry_ms}", headers=HEADERS)
+    assert response.status_code == status
+    verify.assert_called_once_with("aaaa.bbbb.cccc", ORIGIN)
+    execute.assert_called_once_with(IDENTITY, expiry_ms)
+
+
+def test_expired_orphan_requires_authentication_then_acknowledges_without_sql(transport, monkeypatch):
+    client, verify = transport
+    expiry_ms = int(utcnow().timestamp() * 1000) - 1
+    execute = MagicMock(side_effect=AssertionError("Expired task cannot open SQL"))
+    monkeypatch.setattr(worker, "execute", execute)
+    assert client.post(f"{PATH}/{expiry_ms}").status_code == 401
+    verify.assert_not_called()
+    assert client.post(f"{PATH}/{expiry_ms}", headers=HEADERS, content="forbidden").status_code == 400
+    assert client.post(f"{PATH}/{expiry_ms}", headers=HEADERS).status_code == 204
+    execute.assert_not_called()
+
+
+@pytest.mark.parametrize("expiry", ["01", "123", "17000000000000", "+1700000000000", "1700000000000?query=1", "%31" + "700000000000"])
+def test_noncanonical_expiry_never_opens_sql(transport, monkeypatch, expiry):
+    client, _ = transport
+    execute = MagicMock()
+    monkeypatch.setattr(worker, "execute", execute)
+    assert client.post(f"{PATH}/{expiry}", headers=HEADERS).status_code == 400
+    execute.assert_not_called()
+
+
+def test_authentic_early_missing_row_retries_until_expiry_then_stops_without_sql(transport, monkeypatch):
+    client, _ = transport
+    now = utcnow()
+    monkeypatch.setattr(worker, "utcnow", lambda: now)
+    expiry_ms = int((now + timedelta(minutes=10)).timestamp() * 1000)
+    engine = create_engine("sqlite://", hide_parameters=True, poolclass=StaticPool, connect_args={"check_same_thread": False})
+    NotificationOutbox.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(database, "SessionLocal", factory)
+    from backend.app.domains.notifications import wake_budget
+    # This route test isolates the missing outbox boundary; real funding
+    # reservations have their own admission/crash/concurrency controls.
+    monkeypatch.setattr(wake_budget, "begin_wake_attempt", lambda *_args, **_kwargs: "admitted")
+    assert client.post(f"{PATH}/{expiry_ms}", headers=HEADERS).status_code == 409
+    monkeypatch.setattr(worker, "utcnow", lambda: now + timedelta(minutes=10))
+    monkeypatch.setattr(database, "SessionLocal", lambda: pytest.fail("Expired task cannot connect to SQL"))
+    assert client.post(f"{PATH}/{expiry_ms}", headers=HEADERS).status_code == 204
+    engine.dispose()
+
+
+def test_notification_lifetime_cannot_be_extended_by_task_path(transport, monkeypatch):
+    client, _ = transport
+    expiry_ms = int((utcnow() + timedelta(minutes=16)).timestamp() * 1000)
+    execute = MagicMock()
+    monkeypatch.setattr(worker, "execute", execute)
+    assert client.post(f"{PATH}/{expiry_ms}", headers=HEADERS).status_code == 400
+    execute.assert_not_called()

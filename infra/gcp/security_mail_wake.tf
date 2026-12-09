@@ -39,8 +39,11 @@ resource "google_cloud_tasks_queue" "security_mail_wake" {
     max_dispatches_per_second = 1
   }
   retry_config {
-    max_attempts       = 8
-    max_retry_duration = "0s"
+    # Queue HTTP attempts do not increase the three funded mail-send attempts.
+    # Cover the full 15-minute fixed notification window, including early
+    # missing rows. The authenticated receiver ends expired tasks without SQL.
+    max_attempts       = 64
+    max_retry_duration = "1200s"
     min_backoff        = "30s"
     max_backoff        = "60s"
     max_doublings      = 1
