@@ -386,14 +386,16 @@ def owner_context(directory, application_context):
     state = directory.lstat()
     closure = application_context.restored.closed
     closure.verify_custody()
+    journal = (closure.journal_path if type(closure) is historical_custody.ClosedFinalAdmission
+               else closure.journal.directory)
     return {"output_root": str(directory), "output_device": state.st_dev, "output_inode": state.st_ino,
         "controller_root": str(identities.ROOT),
         "identity_profile_sha256": application_context.identity_profile.digest,
         "restore_plan_file_sha256": RESTORE_PLAN_FILE_SHA256,
         "admission_closure_plan_sha256": closure.plan.digest,
-        "admission_closure_journal": str(closure.journal.directory),
-        "admission_closure_journal_device": closure.journal.directory.lstat().st_dev,
-        "admission_closure_journal_inode": closure.journal.directory.lstat().st_ino,
+        "admission_closure_journal": str(journal),
+        "admission_closure_journal_device": journal.lstat().st_dev,
+        "admission_closure_journal_inode": journal.lstat().st_ino,
         "combined_execution_authorized": False, "automatic_replay": False}
 
 
